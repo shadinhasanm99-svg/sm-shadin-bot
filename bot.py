@@ -36,6 +36,11 @@ Auto Balance system (SQLite database):
   /sendproxy <user_id> <details>  (shudhu admin, customer-ke Proxy details pathay)
   /users  (shudhu admin, mot bot user sonkha dekhay)
   /away on | /away off  (shudhu admin, away mode chalu/bondho)
+  /admin  (shudhu admin, button diye Admin Panel — VPN/Proxy dam, nam,
+    meyad, payment number, minimum deposit, Binance UID, USDT rate sob
+    bot-er bhitorei bodlano jay, bot.py-te hat dite hoy na)
+  /importproducts  (shudhu admin, Backup .txt file diye products +
+    payment settings firiye ana)
 
 Guruttopurno sotorkota (Render FREE):
   Balance-er data ei bot-er SQLite file-e (balance.db) thake.
@@ -68,6 +73,7 @@ import sqlite3
 import string
 import urllib.request
 import threading
+from io import BytesIO
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from telegram import (
@@ -79,6 +85,7 @@ from telegram import (
 )
 from telegram.ext import (
     ApplicationBuilder,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
@@ -171,6 +178,21 @@ MAIN_MENU = ReplyKeyboardMarkup(
 )
 
 
+def main_menu_for(user_id):
+    """Admin-er menu-te extra '⚙️ Admin Panel' button thake, onno sobar menu ager motoi."""
+    if is_admin(user_id):
+        return ReplyKeyboardMarkup(
+            [
+                [KeyboardButton("🛒 Buy VPN"), KeyboardButton("🌐 Buy Proxy")],
+                [KeyboardButton("💳 Balance"), KeyboardButton("💰 Deposit")],
+                [KeyboardButton("🔗 Referral"), KeyboardButton("🎧 Support")],
+                [KeyboardButton("📦 আমার অর্ডার"), KeyboardButton("⚙️ Admin Panel")],
+            ],
+            resize_keyboard=True,
+        )
+    return MAIN_MENU
+
+
 def admin_id_int():
     try:
         return int(ADMIN_ID)
@@ -248,7 +270,21 @@ def init_db():
         "status TEXT DEFAULT 'done', "
         "created_at TEXT DEFAULT CURRENT_TIMESTAMP)"
     )
+    # Admin Panel-er products: VPN / Proxy dam, nam, meyad ekhan theke bodlano jay.
+    # active=0 mane muche fela (soft delete) — purono order-er copy alada
+    # thake, tai order-er kono khoti hoy na.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS products ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "kind TEXT, "
+        "name TEXT, "
+        "duration TEXT, "
+        "price INTEGER, "
+        "active INTEGER NOT NULL DEFAULT 1, "
+        "sort_order INTEGER NOT NULL DEFAULT 0)"
+    )
     conn.commit()
+    seed_products_if_empty()
     conn.close()
 
 
@@ -601,6 +637,187 @@ def set_setting(key, value):
     conn.close()
 
 
+# ---------------- Products (Admin Panel theke bodlano jay) ----------------
+# PACKAGES / PROXIES list ekhon shudhu seed default — prothombar DB khali
+# thakle ekhan theke products table-e bosano hoy. Tarpor sob kichu DB thekei pore.
+
+def seed_products_if_empty():
+    conn = get_conn()
+    row = conn.execute("SELECT COUNT(*) FROM products").fetchone()
+    if row and row[0] == 0:
+        items = []
+        for i, (name, duration, price) in enumerate(PACKAGES):
+            items.append(("vpn", name, duration, price, i))
+        for j, (name, duration, price) in enumerate(PROXIES):
+            items.append(("proxy", name, duration, price, j))
+        conn.executemany(
+            "INSERT INTO products (kind, name, duration, price, sort_order)"
+            " VALUES (?, ?, ?, ?, ?)",
+            items,
+        )
+        conn.commit()
+    conn.close()
+
+
+def get_products(kind):
+    """Chalu (active) product-er list: [(id, name, duration, price), ...]."""
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT id, name, duration, price FROM products"
+        " WHERE kind = ? AND active = 1 ORDER BY sort_order, id",
+        (kind,),
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def get_product(pid):
+    """Ekta product: (id, kind, name, duration, price, active) ba None."""
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT id, kind, name, duration, price, active FROM products WHERE id = ?",
+        (pid,),
+    ).fetchone()
+    conn.close()
+    return row
+
+
+def find_product_by_name(kind, name, duration):
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT id, kind, name, duration, price, active FROM products"
+        " WHERE kind = ? AND name = ? AND duration = ?",
+        (kind, name, duration),
+    ).fetchone()
+    conn.close()
+    return row
+
+
+def add_product(kind, name, duration, price):
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM products WHERE kind = ?",
+        (kind,),
+    ).fetchone()
+    cur = conn.execute(
+        "INSERT INTO products (kind, name, duration, price, sort_order)"
+        " VALUES (?, ?, ?, ?, ?)",
+        (kind, name, duration, int(price), row[0]),
+    )
+    pid = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return pid
+
+
+def update_product(pid, name=None, duration=None, price=None):
+    sets = []
+    vals = []
+    if name is not None:
+        sets.append("name = ?")
+        vals.append(name)
+    if duration is not None:
+        sets.append("duration = ?")
+        vals.append(duration)
+    if price is not None:
+        sets.append("price = ?")
+        vals.append(int(price))
+    if not sets:
+        return
+    vals.append(pid)
+    conn = get_conn()
+    conn.execute(f"UPDATE products SET {', '.join(sets)} WHERE id = ?", vals)
+    conn.commit()
+    conn.close()
+
+
+def deactivate_product(pid):
+    """Soft delete — row muche fela hoy na, shudhu active=0 hoy."""
+    conn = get_conn()
+    conn.execute("UPDATE products SET active = 0 WHERE id = ?", (pid,))
+    conn.commit()
+    conn.close()
+
+
+def reactivate_product(pid, price=None):
+    conn = get_conn()
+    if price is not None:
+        conn.execute(
+            "UPDATE products SET active = 1, price = ? WHERE id = ?",
+            (int(price), pid),
+        )
+    else:
+        conn.execute("UPDATE products SET active = 1 WHERE id = ?", (pid,))
+    conn.commit()
+    conn.close()
+
+
+# ---------------- Payment settings (Admin Panel theke bodlano jay) ----------------
+# settings table-e na thakle purono hardcoded dam-i default hisebe cholbe.
+
+def get_payment_number():
+    return get_setting("payment_number", PAYMENT_NUMBER)
+
+
+def get_min_deposit():
+    try:
+        return int(get_setting("min_deposit", "20"))
+    except (TypeError, ValueError):
+        return 20
+
+
+def get_binance_uid():
+    return get_setting("binance_uid", BINANCE_UID)
+
+
+def get_usdt_rate():
+    try:
+        return int(get_setting("usdt_rate", str(USDT_TO_BDT)))
+    except (TypeError, ValueError):
+        return USDT_TO_BDT
+
+
+def products_backup_text():
+    """Backup file-er text — /importproducts diye ei format-ei firano jay."""
+    lines = ["SM SHADIN Products Backup", "VPN:"]
+    for _pid, name, duration, price in get_products("vpn"):
+        lines.append(f"vpn|{name}|{duration}|{price}")
+    lines.append("PROXY:")
+    for _pid, name, duration, price in get_products("proxy"):
+        lines.append(f"proxy|{name}|{duration}|{price}")
+    lines.append("PAYMENT:")
+    lines.append(f"payment_number|{get_payment_number()}")
+    lines.append(f"min_deposit|{get_min_deposit()}")
+    lines.append(f"binance_uid|{get_binance_uid()}")
+    lines.append(f"usdt_rate|{get_usdt_rate()}")
+    return "\n".join(lines) + "\n"
+
+
+def parse_products_backup(text):
+    """Backup text theke (products, settings) ber korun.
+    products: [(kind, name, duration, price), ...]
+    settings: {"payment_number": ..., "min_deposit": ..., ...}"""
+    products = []
+    settings = {}
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) == 4 and parts[0] in ("vpn", "proxy"):
+            try:
+                price = int(parts[3])
+            except ValueError:
+                continue
+            if parts[1] and parts[2] and price > 0:
+                products.append((parts[0], parts[1], parts[2], price))
+        elif len(parts) == 2 and parts[0] in (
+            "payment_number", "min_deposit", "binance_uid", "usdt_rate"
+        ):
+            settings[parts[0]] = parts[1]
+    return products, settings
+
+
 # ---------------- Health server (Render free) ----------------
 
 def start_health_server():
@@ -703,10 +920,10 @@ def start_health_server():
 
 def package_keyboard():
     buttons = []
-    for i, (name, duration, price) in enumerate(PACKAGES):
+    for pid, name, duration, price in get_products("vpn"):
         buttons.append([
             InlineKeyboardButton(
-                f"{name} - {duration} - ৳{price}", callback_data=f"pkg:{i}"
+                f"{name} - {duration} - ৳{price}", callback_data=f"pkg:{pid}"
             )
         ])
     buttons.append([InlineKeyboardButton("📢 Community Channel", url=CHANNEL_LINK)])
@@ -716,10 +933,10 @@ def package_keyboard():
 
 def proxy_keyboard():
     buttons = []
-    for i, (name, duration, price) in enumerate(PROXIES):
+    for pid, name, duration, price in get_products("proxy"):
         buttons.append([
             InlineKeyboardButton(
-                f"{name} - {duration} - ৳{price}", callback_data=f"proxy:{i}"
+                f"{name} - {duration} - ৳{price}", callback_data=f"proxy:{pid}"
             )
         ])
     buttons.append([InlineKeyboardButton("📢 Community Channel", url=CHANNEL_LINK)])
@@ -898,13 +1115,13 @@ async def verify_join_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     await query.answer()
     user_id = query.from_user.id
     if is_admin(user_id):
-        await query.message.reply_text(welcome_text(), reply_markup=MAIN_MENU)
+        await query.message.reply_text(welcome_text(), reply_markup=main_menu_for(user_id))
         return
     member = await is_channel_member(context.bot, user_id)
     if member is True:
         await query.message.reply_text(
             "✅ ভেরিফাই সফল! আপনি চ্যানেলে জয়েন করেছেন।\n\n" + welcome_text(),
-            reply_markup=MAIN_MENU,
+            reply_markup=main_menu_for(user_id),
         )
     elif member is None:
         await query.message.reply_text(
@@ -933,7 +1150,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
     if not await check_force_join(update.message, context.bot, update.message.from_user.id):
         return
-    await update.message.reply_text(welcome_text(), reply_markup=MAIN_MENU)
+    await update.message.reply_text(welcome_text(), reply_markup=main_menu_for(update.message.from_user.id))
 
 
 async def packages_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -999,10 +1216,10 @@ async def menu_deposit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "💰 Deposit করতে প্রথমে কত জমা দেবেন, শুধু সংখ্যাটা লিখুন।\n"
         "বিকাশ / নগদ হলে টাকা, Binance Pay হলে USDT লিখুন (যেমন 0.20)।\n"
-        "Minimum deposit ৳20 / 0.20 USDT।\n\n"
+        f"Minimum deposit ৳{get_min_deposit()} / 0.20 USDT।\n\n"
         "টাকা পাঠাবেন এই নম্বরে:\n"
-        f"বিকাশ / নগদ: {code(PAYMENT_NUMBER)}\n"
-        f"🟡 Binance Pay UID: {code(BINANCE_UID)}"
+        f"বিকাশ / নগদ: {code(get_payment_number())}\n"
+        f"🟡 Binance Pay UID: {code(get_binance_uid())}"
         , parse_mode="HTML",
     )
 
@@ -1074,8 +1291,15 @@ async def package_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     ensure_user(query.from_user)
-    index = int(query.data.split(":")[1])
-    name, duration, price = PACKAGES[index]
+    pid = int(query.data.split(":")[1])
+    row = get_product(pid)
+    if not row or not row[5]:
+        await query.answer("এই প্যাকেজটি আর পাওয়া যাচ্ছে না।", show_alert=True)
+        await query.edit_message_text(
+            "📦 VPN প্যাকেজসমূহ:", reply_markup=package_keyboard()
+        )
+        return
+    _, _, name, duration, price, _ = row
     balance = get_balance(query.from_user.id)
     context.user_data["package"] = (name, duration, price)
     text = (
@@ -1087,11 +1311,11 @@ async def package_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton(
             f"💳 Balance দিয়ে কিনুন (৳{price})",
-            callback_data=f"paybal:{index}",
+            callback_data=f"paybal:{pid}",
         )],
         [InlineKeyboardButton(
             "💵 বিকাশ / নগদ দিয়ে কিনুন",
-            callback_data=f"paycash:{index}",
+            callback_data=f"paycash:{pid}",
         )],
         [InlineKeyboardButton("⬅️ প্যাকেজ লিস্টে ফিরুন", callback_data="back")],
     ])
@@ -1102,8 +1326,15 @@ async def pay_with_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     user = query.from_user
     ensure_user(user)
-    index = int(query.data.split(":")[1])
-    name, duration, price = PACKAGES[index]
+    pid = int(query.data.split(":")[1])
+    row = get_product(pid)
+    if not row or not row[5]:
+        await query.answer("এই প্যাকেজটি আর পাওয়া যাচ্ছে না।", show_alert=True)
+        await query.edit_message_text(
+            "📦 VPN প্যাকেজসমূহ:", reply_markup=package_keyboard()
+        )
+        return
+    _, _, name, duration, price, _ = row
     if not ADMIN_ID:
         await query.answer("এখন অর্ডার নেওয়া যাচ্ছে না।", show_alert=True)
         await query.edit_message_text(
@@ -1155,15 +1386,22 @@ async def pay_with_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def pay_with_cash(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    index = int(query.data.split(":")[1])
-    name, duration, price = PACKAGES[index]
+    pid = int(query.data.split(":")[1])
+    row = get_product(pid)
+    if not row or not row[5]:
+        await query.answer("এই প্যাকেজটি আর পাওয়া যাচ্ছে না।", show_alert=True)
+        await query.edit_message_text(
+            "📦 VPN প্যাকেজসমূহ:", reply_markup=package_keyboard()
+        )
+        return
+    _, _, name, duration, price, _ = row
     context.user_data["package"] = (name, duration, price)
     context.user_data["state"] = WAITING_PAYMENT
     text = (
         f"✅ আপনি বেছেছেন: {name} - {duration}\n"
         f"💰 দাম: ৳{price}\n\n"
         f"💳 পেমেন্ট করুন:\n"
-        f"বিকাশ / নগদ: {code(PAYMENT_NUMBER)}\n\n"
+        f"বিকাশ / নগদ: {code(get_payment_number())}\n\n"
         "পেমেন্ট করার পর TrxID লিখে পাঠান, অথবা পেমেন্টের স্ক্রিনশট পাঠান।\n"
         "আমরা যাচাই করে আপনার অ্যাকাউন্ট পাঠিয়ে দেবো।"
     )
@@ -1188,8 +1426,15 @@ async def proxy_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     ensure_user(query.from_user)
-    index = int(query.data.split(":")[1])
-    name, duration, price = PROXIES[index]
+    pid = int(query.data.split(":")[1])
+    row = get_product(pid)
+    if not row or not row[5]:
+        await query.answer("এই প্যাকেজটি আর পাওয়া যাচ্ছে না।", show_alert=True)
+        await query.edit_message_text(
+            "🌐 Proxy প্যাকেজসমূহ:", reply_markup=proxy_keyboard()
+        )
+        return
+    _, _, name, duration, price, _ = row
     balance = get_balance(query.from_user.id)
     context.user_data["proxy"] = (name, duration, price)
     text = (
@@ -1201,11 +1446,11 @@ async def proxy_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton(
             f"💳 Balance দিয়ে কিনুন (৳{price})",
-            callback_data=f"proxpaybal:{index}",
+            callback_data=f"proxpaybal:{pid}",
         )],
         [InlineKeyboardButton(
             "💵 বিকাশ / নগদ দিয়ে কিনুন",
-            callback_data=f"proxpaycash:{index}",
+            callback_data=f"proxpaycash:{pid}",
         )],
         [InlineKeyboardButton("⬅️ Proxy লিস্টে ফিরুন", callback_data="proxyback")],
     ])
@@ -1216,8 +1461,15 @@ async def pay_proxy_with_balance(update: Update, context: ContextTypes.DEFAULT_T
     query = update.callback_query
     user = query.from_user
     ensure_user(user)
-    index = int(query.data.split(":")[1])
-    name, duration, price = PROXIES[index]
+    pid = int(query.data.split(":")[1])
+    row = get_product(pid)
+    if not row or not row[5]:
+        await query.answer("এই প্যাকেজটি আর পাওয়া যাচ্ছে না।", show_alert=True)
+        await query.edit_message_text(
+            "🌐 Proxy প্যাকেজসমূহ:", reply_markup=proxy_keyboard()
+        )
+        return
+    _, _, name, duration, price, _ = row
     if not ADMIN_ID:
         await query.answer("এখন অর্ডার নেওয়া যাচ্ছে না।", show_alert=True)
         await query.edit_message_text(
@@ -1269,15 +1521,22 @@ async def pay_proxy_with_balance(update: Update, context: ContextTypes.DEFAULT_T
 async def pay_proxy_with_cash(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    index = int(query.data.split(":")[1])
-    name, duration, price = PROXIES[index]
+    pid = int(query.data.split(":")[1])
+    row = get_product(pid)
+    if not row or not row[5]:
+        await query.answer("এই প্যাকেজটি আর পাওয়া যাচ্ছে না।", show_alert=True)
+        await query.edit_message_text(
+            "🌐 Proxy প্যাকেজসমূহ:", reply_markup=proxy_keyboard()
+        )
+        return
+    _, _, name, duration, price, _ = row
     context.user_data["proxy"] = (name, duration, price)
     context.user_data["state"] = WAITING_PROXY_PAYMENT
     text = (
         f"✅ আপনি বেছেছেন: {name} - {duration}\n"
         f"💰 দাম: ৳{price}\n\n"
         f"💳 পেমেন্ট করুন:\n"
-        f"বিকাশ / নগদ: {code(PAYMENT_NUMBER)}\n\n"
+        f"বিকাশ / নগদ: {code(get_payment_number())}\n\n"
         "পেমেন্ট করার পর TrxID লিখে পাঠান, অথবা পেমেন্টের স্ক্রিনশট পাঠান।\n"
         "আমরা যাচাই করে আপনার Proxy details পাঠিয়ে দেবো।"
     )
@@ -1492,6 +1751,24 @@ async def importusers_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     )
 
 
+async def do_broadcast(bot, message):
+    """Sob user-ke broadcast pathan. Returns (peyeche, payni).
+    /broadcast command ar Admin Panel, dujonei eki function chalai."""
+    user_ids = get_all_user_ids()
+    text = f"📢 SM SHADIN Shop:\n\n{message}"
+    success = 0
+    failed = 0
+    for uid in user_ids:
+        try:
+            await bot.send_message(chat_id=uid, text=text)
+            success += 1
+        except Exception as exc:
+            logger.warning("Broadcast pathate parini %s: %s", uid, exc)
+            failed += 1
+        await asyncio.sleep(0.05)
+    return success, failed
+
+
 async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.message.from_user
     if not is_admin(user.id):
@@ -1511,17 +1788,7 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("কোনো ইউজার পাওয়া যায়নি। কেউ /start করলে তবেই broadcast যাবে।")
         return
     await update.message.reply_text(f"📢 Broadcast শুরু হচ্ছে, মোট ইউজার: {len(user_ids)} জন...")
-    text = f"📢 SM SHADIN Shop:\n\n{message}"
-    success = 0
-    failed = 0
-    for uid in user_ids:
-        try:
-            await context.bot.send_message(chat_id=uid, text=text)
-            success += 1
-        except Exception as exc:
-            logger.warning("Broadcast pathate parini %s: %s", uid, exc)
-            failed += 1
-        await asyncio.sleep(0.05)
+    success, failed = await do_broadcast(context.bot, message)
     await update.message.reply_text(f"✅ Broadcast শেষ! পেয়েছে: {success} জন, পায়নি: {failed} জন।")
 
 
@@ -1664,11 +1931,8 @@ async def reply_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
-async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.message.from_user
-    if not is_admin(user.id):
-        await update.message.reply_text("এই কমান্ড শুধু অ্যাডমিন ব্যবহার করতে পারবে।")
-        return
+def get_stats_text():
+    """Stats-er lekha — /stats command ar Admin Panel, dujonei eki lekha dekhay."""
     conn = get_conn()
     total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
     total_balance = conn.execute("SELECT COALESCE(SUM(balance), 0) FROM users").fetchone()[0]
@@ -1686,7 +1950,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "SELECT COUNT(*) FROM users WHERE referred_by IS NOT NULL"
     ).fetchone()[0]
     conn.close()
-    await update.message.reply_text(
+    return (
         "📊 SM SHADIN Stats:\n"
         f"👥 মোট ইউজার: {total_users} জন\n"
         f"💳 ইউজারদের মোট ব্যালেন্স: ৳{total_balance}\n"
@@ -1694,6 +1958,14 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"💰 Approve হওয়া Deposit: {dep_count} টা (৳{dep_total})\n"
         f"🔗 Referral দিয়ে আসা ইউজার: {ref_users} জন"
     )
+
+
+async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.message.from_user
+    if not is_admin(user.id):
+        await update.message.reply_text("এই কমান্ড শুধু অ্যাডমিন ব্যবহার করতে পারবে।")
+        return
+    await update.message.reply_text(get_stats_text())
 
 
 async def away_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1722,9 +1994,634 @@ async def away_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+# ---------------- Admin Panel (button diye sob bodlano jay) ----------------
+# /admin ba menu-r "⚙️ Admin Panel" button — shudhu admin-er jonno.
+# VPN/Proxy-r dam, nam, meyad, payment number, minimum deposit,
+# Binance UID, USDT rate — sob bot-er bhitorei bodlano jay,
+# bot.py-te ar kokhono hat dite hobe na.
+# Prottek callback-e ar prottek free-text step-e is_admin abar check kora hoy.
+# Free-text step cholakalin admin-er lekha menu button-er regex-e na giye
+# ekhanei dhora hoy (group -1 handler, niche main()-e dekhun), jate step-er
+# lekhar modhye 'Support'/'Balance' shobdo thakleo step na vange.
+# Prottek input step-e ❌ বাতিল button ache — chaple state clear hoye panel-e fire ashe.
+
+def admin_panel_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🛒 VPN Products", callback_data="adm:vpn")],
+        [InlineKeyboardButton("🌐 Proxy Products", callback_data="adm:proxy")],
+        [InlineKeyboardButton("💳 Payment Settings", callback_data="adm:pay")],
+        [InlineKeyboardButton("📊 Stats", callback_data="adm:stats"),
+         InlineKeyboardButton("👥 Users", callback_data="adm:users")],
+        [InlineKeyboardButton("📣 Broadcast", callback_data="adm:bcast")],
+        [InlineKeyboardButton("💾 Backup", callback_data="adm:backup")],
+    ])
+
+
+def admin_panel_text():
+    return (
+        "⚙️ Admin Panel\n\n"
+        "এখান থেকে দাম, প্রোডাক্ট আর পেমেন্ট সেটিংস বদলাতে পারবেন — "
+        "কোডে হাত দিতে হবে না।"
+    )
+
+
+def admin_cancel_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("❌ বাতিল", callback_data="adm:cancel")]
+    ])
+
+
+def admin_back_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⬅️ Admin Panel", callback_data="adm:panel")]
+    ])
+
+
+def admin_products_keyboard(kind):
+    rows = get_products(kind)
+    buttons = []
+    for pid, name, duration, price in rows:
+        buttons.append([InlineKeyboardButton(
+            f"{name} - {duration} - ৳{price}", callback_data=f"adm:prod:{pid}"
+        )])
+    label = "VPN" if kind == "vpn" else "Proxy"
+    buttons.append([InlineKeyboardButton(
+        f"➕ নতুন {label} যোগ করুন", callback_data=f"adm:add:{kind}"
+    )])
+    buttons.append([InlineKeyboardButton("⬅️ Admin Panel", callback_data="adm:panel")])
+    return InlineKeyboardMarkup(buttons)
+
+
+def admin_products_text(kind):
+    label = "VPN" if kind == "vpn" else "Proxy"
+    icon = "🛒" if kind == "vpn" else "🌐"
+    rows = get_products(kind)
+    lines = [f"{icon} {label} Products (মোট {len(rows)} টা):"]
+    for _pid, name, duration, price in rows:
+        lines.append(f"• {name} - {duration} - ৳{price}")
+    lines.append("\nবদলাতে একটাতে চাপ দিন।")
+    return "\n".join(lines)
+
+
+def admin_product_text(row):
+    _pid, kind, name, duration, price, _active = row
+    icon = "🛒" if kind == "vpn" else "🌐"
+    return (
+        f"{icon} {name}\n"
+        f"মেয়াদ: {duration}\n"
+        f"দাম: ৳{price}"
+    )
+
+
+def admin_product_keyboard(pid, kind):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✏️ দাম বদলান", callback_data=f"adm:price:{pid}")],
+        [InlineKeyboardButton("✏️ নাম/মেয়াদ বদলান", callback_data=f"adm:rename:{pid}")],
+        [InlineKeyboardButton("🗑️ মুছুন", callback_data=f"adm:del:{pid}")],
+        [InlineKeyboardButton("⬅️ Back", callback_data=f"adm:{kind}")],
+    ])
+
+
+def payment_settings_text():
+    return (
+        "💳 Payment Settings\n\n"
+        f"বিকাশ / নগদ নম্বর: {code(get_payment_number())}\n"
+        f"Minimum Deposit: ৳{get_min_deposit()}\n"
+        f"🟡 Binance UID: {code(get_binance_uid())}\n"
+        f"USDT Rate: 1 USDT = ৳{get_usdt_rate()}\n\n"
+        "বদলাতে নিচের বোতাম চাপুন।"
+    )
+
+
+def payment_settings_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📱 নম্বর বদলান", callback_data="adm:paynum")],
+        [InlineKeyboardButton("💰 Minimum Deposit বদলান", callback_data="adm:paymin")],
+        [InlineKeyboardButton("🟡 Binance UID বদলান", callback_data="adm:payuid")],
+        [InlineKeyboardButton("💱 USDT Rate বদলান", callback_data="adm:payrate")],
+        [InlineKeyboardButton("⬅️ Admin Panel", callback_data="adm:panel")],
+    ])
+
+
+async def admin_edit(query, text, reply_markup=None, parse_mode=None):
+    """Panel message edit — aki text hole Telegram error dey, seta ignore korun."""
+    try:
+        await query.edit_message_text(
+            text, reply_markup=reply_markup, parse_mode=parse_mode
+        )
+    except Exception as exc:
+        logger.warning("Admin panel edit korte parini: %s", exc)
+
+
+async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.message.from_user
+    if not is_admin(user.id):
+        await update.message.reply_text("এই কমান্ড শুধু অ্যাডমিন ব্যবহার করতে পারবে।")
+        return
+    context.user_data.pop("admin_state", None)
+    await update.message.reply_text(admin_panel_text(), reply_markup=admin_panel_keyboard())
+
+
+async def admin_panel_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Reply keyboard-er '⚙️ Admin Panel' button."""
+    user = update.message.from_user
+    if not is_admin(user.id):
+        return
+    ensure_user(user)
+    context.user_data.pop("admin_state", None)
+    await update.message.reply_text(admin_panel_text(), reply_markup=admin_panel_keyboard())
+
+
+async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user = query.from_user
+    if not is_admin(user.id):
+        await query.answer("শুধু অ্যাডমিন ব্যবহার করতে পারবে।", show_alert=True)
+        return
+    await query.answer()
+    parts = (query.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+
+    if action in ("panel", "cancel"):
+        context.user_data.pop("admin_state", None)
+        await admin_edit(query, admin_panel_text(), admin_panel_keyboard())
+        return
+
+    if action in ("vpn", "proxy"):
+        await admin_edit(
+            query, admin_products_text(action), admin_products_keyboard(action)
+        )
+        return
+
+    if action == "prod":
+        try:
+            row = get_product(int(parts[2]))
+        except (IndexError, ValueError):
+            row = None
+        if not row or not row[5]:
+            await admin_edit(query, "❌ এই প্রোডাক্টটি আর নেই।", admin_back_keyboard())
+            return
+        await admin_edit(
+            query, admin_product_text(row), admin_product_keyboard(row[0], row[1])
+        )
+        return
+
+    if action == "price":
+        try:
+            row = get_product(int(parts[2]))
+        except (IndexError, ValueError):
+            row = None
+        if not row or not row[5]:
+            await admin_edit(query, "❌ এই প্রোডাক্টটি আর নেই।", admin_back_keyboard())
+            return
+        context.user_data["admin_state"] = {"step": "edit_price", "pid": row[0]}
+        await admin_edit(
+            query,
+            f"✏️ {row[2]} - {row[3]}\nবর্তমান দাম: ৳{row[4]}\n\n"
+            "নতুন দাম শুধু সংখ্যায় লিখুন। যেমন: 25",
+            admin_cancel_keyboard(),
+        )
+        return
+
+    if action == "rename":
+        try:
+            row = get_product(int(parts[2]))
+        except (IndexError, ValueError):
+            row = None
+        if not row or not row[5]:
+            await admin_edit(query, "❌ এই প্রোডাক্টটি আর নেই।", admin_back_keyboard())
+            return
+        context.user_data["admin_state"] = {"step": "edit_name", "pid": row[0]}
+        await admin_edit(
+            query,
+            f"✏️ {row[2]} - {row[3]}\n\n"
+            "নতুন নাম আর মেয়াদ একসাথে লিখুন, মাঝখানে | দিন।\n"
+            "যেমন: Nord VPN | 7 din",
+            admin_cancel_keyboard(),
+        )
+        return
+
+    if action == "del":
+        try:
+            row = get_product(int(parts[2]))
+        except (IndexError, ValueError):
+            row = None
+        if not row or not row[5]:
+            await admin_edit(query, "❌ এই প্রোডাক্টটি আর নেই।", admin_back_keyboard())
+            return
+        await admin_edit(
+            query,
+            f"🗑️ মুছে ফেলবেন?\n{row[2]} - {row[3]} - ৳{row[4]}\n\n"
+            "পুরনো অর্ডারের কোনো ক্ষতি হবে না।",
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton(
+                    "✅ হ্যাঁ, মুছুন", callback_data=f"adm:delok:{row[0]}"
+                )],
+                [InlineKeyboardButton(
+                    "❌ না", callback_data=f"adm:prod:{row[0]}"
+                )],
+            ]),
+        )
+        return
+
+    if action == "delok":
+        try:
+            row = get_product(int(parts[2]))
+        except (IndexError, ValueError):
+            row = None
+        if not row:
+            await admin_edit(query, "❌ এই প্রোডাক্টটি আর নেই।", admin_back_keyboard())
+            return
+        kind = row[1]
+        deactivate_product(row[0])
+        await admin_edit(
+            query,
+            f"✅ মুছে ফেলা হয়েছে: {row[2]} - {row[3]}\n\n" + admin_products_text(kind),
+            admin_products_keyboard(kind),
+        )
+        return
+
+    if action == "add":
+        kind = parts[2] if len(parts) > 2 else "vpn"
+        if kind not in ("vpn", "proxy"):
+            kind = "vpn"
+        label = "VPN" if kind == "vpn" else "Proxy"
+        context.user_data["admin_state"] = {"step": f"{kind}_add_name"}
+        await admin_edit(
+            query,
+            f"➕ নতুন {label} যোগ করুন\n\nপ্রথমে নাম লিখুন। যেমন: Nord VPN",
+            admin_cancel_keyboard(),
+        )
+        return
+
+    if action == "pay":
+        await admin_edit(
+            query, payment_settings_text(), payment_settings_keyboard(),
+            parse_mode="HTML",
+        )
+        return
+
+    if action == "paynum":
+        context.user_data["admin_state"] = {"step": "pay_number"}
+        await admin_edit(
+            query,
+            f"📱 বর্তমান নম্বর: {code(get_payment_number())}\n\n"
+            "নতুন বিকাশ / নগদ নম্বর লিখুন।",
+            admin_cancel_keyboard(), parse_mode="HTML",
+        )
+        return
+
+    if action == "paymin":
+        context.user_data["admin_state"] = {"step": "pay_min"}
+        await admin_edit(
+            query,
+            f"💰 বর্তমান Minimum Deposit: ৳{get_min_deposit()}\n\n"
+            "নতুন Minimum Deposit শুধু সংখ্যায় লিখুন।",
+            admin_cancel_keyboard(),
+        )
+        return
+
+    if action == "payuid":
+        context.user_data["admin_state"] = {"step": "pay_uid"}
+        await admin_edit(
+            query,
+            f"🟡 বর্তমান Binance UID: {code(get_binance_uid())}\n\n"
+            "নতুন Binance UID লিখুন।",
+            admin_cancel_keyboard(), parse_mode="HTML",
+        )
+        return
+
+    if action == "payrate":
+        context.user_data["admin_state"] = {"step": "pay_rate"}
+        await admin_edit(
+            query,
+            f"💱 বর্তমান USDT Rate: 1 USDT = ৳{get_usdt_rate()}\n\n"
+            "নতুন rate শুধু সংখ্যায় লিখুন। যেমন: 125",
+            admin_cancel_keyboard(),
+        )
+        return
+
+    if action == "stats":
+        await admin_edit(query, get_stats_text(), admin_back_keyboard())
+        return
+
+    if action == "users":
+        count = get_user_count()
+        await admin_edit(
+            query,
+            f"👥 মোট বট ইউজার: {count} জন\n(এরা সবাই বটে /start করেছে।)",
+            admin_back_keyboard(),
+        )
+        return
+
+    if action == "bcast":
+        context.user_data["admin_state"] = {"step": "broadcast"}
+        await admin_edit(
+            query,
+            "📣 Broadcast: সব ইউজারকে যে মেসেজ পাঠাতে চান, সেটা লিখুন।",
+            admin_cancel_keyboard(),
+        )
+        return
+
+    if action == "backup":
+        buf = BytesIO(products_backup_text().encode("utf-8"))
+        await context.bot.send_document(
+            chat_id=user.id,
+            document=buf,
+            filename="sm-shadin-products-backup.txt",
+            caption=(
+                "💾 Products + Payment Settings Backup\n\n"
+                "এই ফাইলটা সেভ করে রাখুন। Render restart/redeploy-তে DB মুছে গেলে "
+                "/importproducts দিয়ে এই ফাইলটা পাঠিয়ে সব ফিরিয়ে আনতে পারবেন।"
+            ),
+        )
+        return
+
+
+def parse_admin_int(text):
+    """'৳25' / '25' / '25,000' theke positive int, na hole None."""
+    raw = (text or "").strip().replace("৳", "").replace(",", "").replace(" ", "")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
+
+
+async def handle_admin_state(update, context):
+    """Admin Panel-er free-text step handle korun. Consume korle True."""
+    admin_state = context.user_data.get("admin_state")
+    if not admin_state:
+        return False
+    user = update.message.from_user
+    if not is_admin(user.id):
+        context.user_data.pop("admin_state", None)
+        return False
+    step = admin_state.get("step", "")
+    text = (update.message.text or "").strip()
+    if update.message.photo:
+        await update.message.reply_text("❌ এই ধাপে ছবি না, শুধু লেখা পাঠান।")
+        return True
+
+    async def done(msg, parse_mode=None):
+        context.user_data.pop("admin_state", None)
+        await update.message.reply_text(
+            msg, reply_markup=admin_panel_keyboard(), parse_mode=parse_mode
+        )
+
+    async def retry(msg):
+        await update.message.reply_text(msg, reply_markup=admin_cancel_keyboard())
+
+    if step == "import_products_wait":
+        await retry(
+            "💾 Backup .txt ফাইলটা পাঠান।\n"
+            "অথবা বাতিল করতে ❌ বাতিল চাপুন।"
+        )
+        return True
+
+    if step == "edit_price":
+        price = parse_admin_int(text)
+        if price is None:
+            await retry("❌ দাম সংখ্যায় লিখুন। যেমন: 25")
+            return True
+        pid = admin_state.get("pid")
+        row = get_product(pid)
+        if not row or not row[5]:
+            await done("❌ এই প্রোডাক্টটি আর নেই।")
+            return True
+        update_product(pid, price=price)
+        await done(f"✅ দাম বদলানো হয়েছে!\n{row[2]} - {row[3]} - ৳{price}")
+        return True
+
+    if step == "edit_name":
+        parts = [p.strip() for p in text.split("|")]
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            await retry("❌ এভাবে লিখুন: নাম | মেয়াদ\nযেমন: Nord VPN | 7 din")
+            return True
+        pid = admin_state.get("pid")
+        row = get_product(pid)
+        if not row or not row[5]:
+            await done("❌ এই প্রোডাক্টটি আর নেই।")
+            return True
+        update_product(pid, name=parts[0][:64], duration=parts[1][:32])
+        await done(f"✅ বদলানো হয়েছে!\n{parts[0]} - {parts[1]} - ৳{row[4]}")
+        return True
+
+    if step in ("vpn_add_name", "proxy_add_name"):
+        kind = "vpn" if step.startswith("vpn") else "proxy"
+        if not text or len(text) > 64:
+            await retry("❌ নামটা আবার লিখুন (খালি না, ৬৪ অক্ষরের মধ্যে)।")
+            return True
+        admin_state["name"] = text
+        admin_state["step"] = f"{kind}_add_duration"
+        await update.message.reply_text(
+            f"নাম: {text}\n\nএবার মেয়াদ লিখুন। যেমন: 7 din (Proxy হলে TK লিখুন)",
+            reply_markup=admin_cancel_keyboard(),
+        )
+        return True
+
+    if step in ("vpn_add_duration", "proxy_add_duration"):
+        kind = "vpn" if step.startswith("vpn") else "proxy"
+        if not text or len(text) > 32:
+            await retry("❌ মেয়াদটা আবার লিখুন। যেমন: 7 din")
+            return True
+        admin_state["duration"] = text
+        admin_state["step"] = f"{kind}_add_price"
+        await update.message.reply_text(
+            f"{admin_state.get('name')} - {text}\n\nএবার দাম শুধু সংখ্যায় লিখুন। যেমন: 20",
+            reply_markup=admin_cancel_keyboard(),
+        )
+        return True
+
+    if step in ("vpn_add_price", "proxy_add_price"):
+        kind = "vpn" if step.startswith("vpn") else "proxy"
+        price = parse_admin_int(text)
+        if price is None:
+            await retry("❌ দাম সংখ্যায় লিখুন। যেমন: 20")
+            return True
+        name = admin_state.get("name", "")
+        duration = admin_state.get("duration", "")
+        add_product(kind, name, duration, price)
+        label = "VPN" if kind == "vpn" else "Proxy"
+        await done(f"✅ নতুন {label} যোগ হয়েছে!\n{name} - {duration} - ৳{price}")
+        return True
+
+    if step == "pay_number":
+        num = text.replace(" ", "").replace("-", "")
+        if not num.isdigit() or not 10 <= len(num) <= 12:
+            await retry("❌ নম্বরটা শুধু সংখ্যায় লিখুন। যেমন: 01879173170")
+            return True
+        set_setting("payment_number", num)
+        await done(
+            f"✅ বিকাশ / নগদ নম্বর বদলানো হয়েছে: {code(num)}",
+            parse_mode="HTML",
+        )
+        return True
+
+    if step == "pay_min":
+        val = parse_admin_int(text)
+        if val is None:
+            await retry("❌ Minimum Deposit সংখ্যায় লিখুন। যেমন: 20")
+            return True
+        set_setting("min_deposit", str(val))
+        await done(f"✅ Minimum Deposit বদলানো হয়েছে: ৳{val}")
+        return True
+
+    if step == "pay_uid":
+        uid = text.replace(" ", "")
+        if not uid.isdigit() or len(uid) < 5:
+            await retry("❌ Binance UID শুধু সংখ্যায় লিখুন।")
+            return True
+        set_setting("binance_uid", uid)
+        await done(
+            f"✅ Binance UID বদলানো হয়েছে: {code(uid)}",
+            parse_mode="HTML",
+        )
+        return True
+
+    if step == "pay_rate":
+        val = parse_admin_int(text)
+        if val is None:
+            await retry("❌ USDT Rate সংখ্যায় লিখুন। যেমন: 125")
+            return True
+        set_setting("usdt_rate", str(val))
+        await done(f"✅ USDT Rate বদলানো হয়েছে: 1 USDT = ৳{val}")
+        return True
+
+    if step == "broadcast":
+        if not text:
+            await retry("❌ মেসেজটা লিখুন।")
+            return True
+        if len(text) > 4000:
+            await retry("❌ মেসেজটা অনেক বড়, ৪০০০ অক্ষরের মধ্যে লিখুন।")
+            return True
+        context.user_data.pop("admin_state", None)
+        await update.message.reply_text("📢 Broadcast শুরু হচ্ছে...")
+        success, failed = await do_broadcast(context.bot, text)
+        await update.message.reply_text(
+            f"✅ Broadcast শেষ! পেয়েছে: {success} জন, পায়নি: {failed} জন।",
+            reply_markup=admin_panel_keyboard(),
+        )
+        return True
+
+    # Ochena step hole clear kore din, jate atke na thake.
+    context.user_data.pop("admin_state", None)
+    return False
+
+
+async def handle_admin_state_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin Panel-er step cholakalin admin-er text ekhane dhora hoy.
+    Menu button-er regex handler-er age (group -1) chalano hoy, jate step-er
+    lekha menu-te na chole jay. Step na thakle kichu na kore chere din —
+    tahole porer group-er menu handler ager motoi cholbe."""
+    if context.user_data.get("admin_state") and is_admin(update.message.from_user.id):
+        if await handle_admin_state(update, context):
+            raise ApplicationHandlerStop
+
+
+async def importproducts_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.message.from_user
+    if not is_admin(user.id):
+        await update.message.reply_text("এই কমান্ড শুধু অ্যাডমিন ব্যবহার করতে পারবে।")
+        return
+    context.user_data["admin_state"] = {"step": "import_products_wait"}
+    await update.message.reply_text(
+        "💾 Products Import: Backup .txt ফাইলটা এখানে পাঠান।\n"
+        "ফরম্যাট: vpn|নাম|মেয়াদ|দাম — প্রতি লাইনে একটা করে।\n"
+        "আগের নাম-মেয়াদ মিললে দাম আপডেট হবে, না মিললে নতুন যোগ হবে।",
+        reply_markup=admin_cancel_keyboard(),
+    )
+
+
+async def handle_admin_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Backup .txt file pele products + payment settings firiye anun."""
+    user = update.message.from_user
+    if not is_admin(user.id):
+        return
+    admin_state = context.user_data.get("admin_state") or {}
+    if admin_state.get("step") != "import_products_wait":
+        return
+    doc = update.message.document
+    if not doc or not (doc.file_name or "").lower().endswith(".txt"):
+        await update.message.reply_text(
+            "❌ শুধু .txt ফাইল পাঠান।",
+            reply_markup=admin_cancel_keyboard(),
+        )
+        return
+    try:
+        tg_file = await doc.get_file()
+        raw = await tg_file.download_as_bytearray()
+        text = bytes(raw).decode("utf-8", "ignore")
+    except Exception as exc:
+        logger.warning("Backup file porte parini: %s", exc)
+        await update.message.reply_text(
+            "❌ ফাইলটা পড়া যায়নি, আবার পাঠান।",
+            reply_markup=admin_cancel_keyboard(),
+        )
+        return
+    products, settings = parse_products_backup(text)
+    added = 0
+    updated = 0
+    for kind, name, duration, price in products:
+        row = find_product_by_name(kind, name, duration)
+        if row:
+            reactivate_product(row[0], price=price)
+            updated += 1
+        else:
+            add_product(kind, name, duration, price)
+            added += 1
+    applied = 0
+    if "payment_number" in settings:
+        num = settings["payment_number"].replace(" ", "")
+        if num.isdigit() and 10 <= len(num) <= 12:
+            set_setting("payment_number", num)
+            applied += 1
+    if "min_deposit" in settings:
+        try:
+            val = int(settings["min_deposit"])
+            if val > 0:
+                set_setting("min_deposit", str(val))
+                applied += 1
+        except ValueError:
+            pass
+    if "binance_uid" in settings:
+        uid = settings["binance_uid"].replace(" ", "")
+        if uid.isdigit() and len(uid) >= 5:
+            set_setting("binance_uid", uid)
+            applied += 1
+    if "usdt_rate" in settings:
+        try:
+            val = int(settings["usdt_rate"])
+            if val > 0:
+                set_setting("usdt_rate", str(val))
+                applied += 1
+        except ValueError:
+            pass
+    context.user_data.pop("admin_state", None)
+    await update.message.reply_text(
+        "✅ Import শেষ!\n"
+        f"🆕 নতুন প্রোডাক্ট: {added} টা\n"
+        f"🔄 দাম আপডেট: {updated} টা\n"
+        f"💳 পেমেন্ট সেটিংস: {applied} টা",
+        reply_markup=admin_panel_keyboard(),
+    )
+
+
 # ---------------- Auto reply (preset, keyword based) ----------------
 # Admin-er manual reply charai customer-er sadharon proshner uttor dey.
 # Kono keyword na mille ager away/menu-guide logic cholbe.
+
+def price_list_text(kind):
+    """Auto-reply-er jonno ek line-e dam-er list, DB theke.
+    Proxy-te duration 'TK' hole seta dekhano hoy na."""
+    parts = []
+    for _pid, name, duration, price in get_products(kind):
+        if duration == "TK":
+            parts.append(f"{name} ৳{price}")
+        else:
+            parts.append(f"{name} {duration} ৳{price}")
+    return ", ".join(parts)
+
 
 def auto_reply_text(text):
     if not text:
@@ -1733,33 +2630,28 @@ def auto_reply_text(text):
     if any(k in t for k in ("deposit", "ডিপোজিট", "জমা")):
         return (
             "💰 Deposit করতে Deposit বোতাম চাপুন, তারপর টাকার পরিমাণ লিখুন।\n"
-            "Minimum deposit ৳20।\n"
-            f"বিকাশ / নগদ Send Money করুন: {code(PAYMENT_NUMBER)}\n\n"
+            f"Minimum deposit ৳{get_min_deposit()}।\n"
+            f"বিকাশ / নগদ Send Money করুন: {code(get_payment_number())}\n\n"
             "✅ TrxID সেন্ট করেন, আপনার ব্যালেন্স সাথে সাথে এড হয়ে যাবে অটো বট চেকের মাধ্যমে।\n"
             "ধন্যবাদ।"
         )
     if any(k in t for k in ("payment", "bkash", "nagad", "বিকাশ", "নগদ", "পেমেন্ট", "টাকা পাঠ")):
         return (
             "💳 পেমেন্ট করুন:\n"
-            f"বিকাশ / নগদ Send Money: {code(PAYMENT_NUMBER)}\n\n"
+            f"বিকাশ / নগদ Send Money: {code(get_payment_number())}\n\n"
             "টাকা পাঠানোর পর TrxID এখানে লিখে পাঠান।\n"
             "✅ TrxID সেন্ট করেন, আপনার ব্যালেন্স সাথে সাথে এড হয়ে যাবে অটো বট চেকের মাধ্যমে।"
         )
     if any(k in t for k in ("proxy", "প্রক্সি")):
         return (
             "🌐 Proxy প্যাকেজ:\n"
-            "10 IP (9Proxy) ৳59, 100 MB (9Proxy) ৳25, 200 MB (9Proxy) ৳35,\n"
-            "100 MB (RapidProxy) ৳25, 200 MB (RapidProxy) ৳35,\n"
-            "100 MB (711Proxy) ৳25, 200 MB (711Proxy) ৳35,\n"
-            "200 MB (H143Proxy) ৳10, 500 MB (H143Proxy) ৳20, 1 GB (H143Proxy) ৳40\n\n"
+            f"{price_list_text('proxy')}\n\n"
             "কিনতে নিচের মেনু থেকে Buy Proxy চাপুন।"
         )
     if any(k in t for k in ("price", "dam", "দাম", "প্রাইস", "package", "প্যাকেজ", "list", "লিস্ট")):
         return (
             "📦 VPN প্যাকেজ:\n"
-            "Nord 7 দিন ৳20, Express 3 দিন ৳16, CyberGhost 3 দিন ৳16, PIA 3 দিন ৳16,\n"
-            "Surfshark 7 দিন ৳20, IPVanish 7 দিন ৳20, HMA 7 দিন ৳20,\n"
-            "Proton 14 দিন ৳50, Nord 30 দিন ৳110, HMA 30 দিন ৳50\n\n"
+            f"{price_list_text('vpn')}\n\n"
             "কিনতে নিচের মেনু থেকে Buy VPN চাপুন।"
         )
     if any(k in t for k in ("kinbo", "kinte", "kivabe", "কিনবো", "কিনতে", "কিভাবে", "কেমনে", "order", "অর্ডার")):
@@ -1778,7 +2670,7 @@ def auto_reply_text(text):
     if any(k in t for k in ("balance", "ব্যালেন্স")):
         return (
             "💳 আপনার ব্যালেন্স দেখতে নিচের মেনু থেকে Balance চাপুন।\n"
-            "ব্যালেন্স বাড়াতে Deposit চাপুন। Minimum deposit ৳20।"
+            f"ব্যালেন্স বাড়াতে Deposit চাপুন। Minimum deposit ৳{get_min_deposit()}।"
         )
     if any(k in t for k in ("support", "help", "সমস্যা", "problem", "kotha", "কথা")):
         return (
@@ -1814,6 +2706,12 @@ async def handle_payment_proof(update: Update, context: ContextTypes.DEFAULT_TYP
     ensure_user(user)
     if not await check_force_join(update.message, context.bot, user.id):
         return
+
+    # Admin Panel-er free-text step (photo asleo ekhane dhora hoy;
+    # text message age group -1 handler-e dhora hoyeche).
+    if context.user_data.get("admin_state"):
+        if await handle_admin_state(update, context):
+            return
 
     # Support: Support button chaple porer message admin-er kache jabe.
     if state == WAITING_SUPPORT:
@@ -1879,14 +2777,14 @@ async def handle_payment_proof(update: Update, context: ContextTypes.DEFAULT_TYP
                 return
             # Paisa hisebe integer math — float rounding jhamela erabe.
             usdt_cents = int(round(usdt * 100))
-            amount = (usdt_cents * USDT_TO_BDT + 50) // 100
+            amount = (usdt_cents * get_usdt_rate() + 50) // 100
             context.user_data["deposit_amount"] = amount
             context.user_data["deposit_usdt"] = usdt_cents / 100
             context.user_data["deposit_method"] = "binance"
             context.user_data["state"] = WAITING_DEPOSIT_PROOF
             await update.message.reply_text(
                 f"💰 {usdt_cents / 100:.2f} USDT (৳{amount}) Deposit করুন Binance Pay দিয়ে:\n"
-                f"🟡 Binance UID: {code(BINANCE_UID)}\n\n"
+                f"🟡 Binance UID: {code(get_binance_uid())}\n\n"
                 "✅ পেমেন্টের পর Binance Pay Order ID টা এখানে লিখে পাঠান।\n"
                 "অ্যাডমিন Order ID চেক করে Approve করলে আপনার ব্যালেন্সে টাকা যোগ হয়ে যাবে।",
                 parse_mode="HTML",
@@ -1900,15 +2798,17 @@ async def handle_payment_proof(update: Update, context: ContextTypes.DEFAULT_TYP
                 "শুধু সংখ্যাটা লিখুন।"
             )
             return
-        if amount < 20:
-            await update.message.reply_text("Minimum deposit ৳20। 20 বা তার বেশি লিখুন।")
+        if amount < get_min_deposit():
+            await update.message.reply_text(
+                f"Minimum deposit ৳{get_min_deposit()}। {get_min_deposit()} বা তার বেশি লিখুন।"
+            )
             return
         context.user_data["deposit_amount"] = amount
         context.user_data["deposit_method"] = "bkash"
         context.user_data["state"] = WAITING_DEPOSIT_PROOF
         await update.message.reply_text(
             f"💰 ৳{amount} Deposit করুন:\n"
-            f"বিকাশ / নগদ Send Money করুন: {code(PAYMENT_NUMBER)}\n\n"
+            f"বিকাশ / নগদ Send Money করুন: {code(get_payment_number())}\n\n"
             "✅ TrxID সেন্ট করেন, আপনার ব্যালেন্স সাথে সাথে এড হয়ে যাবে অটো বট চেকের মাধ্যমে।\n"
             "ধন্যবাদ।"
             , parse_mode="HTML",
@@ -1990,13 +2890,13 @@ async def handle_payment_proof(update: Update, context: ContextTypes.DEFAULT_TYP
         dep_id = create_deposit(user.id, user.username, amount, trxid, method)
         if method == "binance":
             usdt = context.user_data.get("deposit_usdt")
-            usdt_text = f"{usdt:.2f} USDT" if usdt else f"{amount / USDT_TO_BDT:.2f} USDT"
+            usdt_text = f"{usdt:.2f} USDT" if usdt else f"{amount / get_usdt_rate():.2f} USDT"
             caption = (
                 "💰 নতুন Deposit Request! (Binance Pay)\n"
                 f"👤 কাস্টমার: {esc(customer_label(user))}\n"
                 f"🆔 User ID: {code(user.id)}\n"
-                f"💵 পরিমাণ: {usdt_text} = ৳{amount} (1 USDT = ৳{USDT_TO_BDT})\n"
-                f"🟡 Binance UID: {code(BINANCE_UID)}\n"
+                f"💵 পরিমাণ: {usdt_text} = ৳{amount} (1 USDT = ৳{get_usdt_rate()})\n"
+                f"🟡 Binance UID: {code(get_binance_uid())}\n"
                 f"📝 Order ID: {code(trxid) if trxid else '-'}\n"
                 "⚠️ Manual check korun — Binance app-e Order ID দেখে verify করুন। SMS auto-match এখানে চলে না।"
             )
@@ -2166,6 +3066,16 @@ def main():
     app.add_handler(CommandHandler("away", away_command))
     app.add_handler(CommandHandler("reply", reply_command))
     app.add_handler(CommandHandler("stats", stats_command))
+    app.add_handler(CommandHandler("admin", admin_command))
+    app.add_handler(CommandHandler("importproducts", importproducts_command))
+    # Admin Panel-er step-er text menu button-er age dhora hoy (group -1),
+    # jate step-er lekha menu-te na chole jay. Step na thakle kichu hoy na.
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND, handle_admin_state_message
+        ),
+        group=-1,
+    )
     app.add_handler(MessageHandler(filters.Regex("Buy VPN"), menu_buy_vpn))
     app.add_handler(MessageHandler(filters.Regex("Buy Proxy"), menu_buy_proxy))
     app.add_handler(MessageHandler(filters.Regex("Balance"), menu_balance))
@@ -2173,6 +3083,7 @@ def main():
     app.add_handler(MessageHandler(filters.Regex("Referral"), menu_referral))
     app.add_handler(MessageHandler(filters.Regex("Support"), menu_support))
     app.add_handler(MessageHandler(filters.Regex("আমার অর্ডার"), menu_my_orders))
+    app.add_handler(MessageHandler(filters.Regex("Admin Panel"), admin_panel_menu))
     app.add_handler(CallbackQueryHandler(verify_join_callback, pattern=r"^verify_join$"))
     app.add_handler(CallbackQueryHandler(package_selected, pattern=r"^pkg:\d+$"))
     app.add_handler(CallbackQueryHandler(pay_with_balance, pattern=r"^paybal:\d+$"))
@@ -2184,6 +3095,8 @@ def main():
     app.add_handler(CallbackQueryHandler(back_to_proxy_list, pattern=r"^proxyback$"))
     app.add_handler(CallbackQueryHandler(approve_deposit, pattern=r"^dep_approve:\d+$"))
     app.add_handler(CallbackQueryHandler(reject_deposit, pattern=r"^dep_reject:\d+$"))
+    app.add_handler(CallbackQueryHandler(admin_callback, pattern=r"^adm:"))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_admin_document))
     app.add_handler(
         MessageHandler(
             filters.PHOTO | (filters.TEXT & ~filters.COMMAND),
