@@ -7,7 +7,7 @@ parbe, ar Deposit kore balance barate parbe.
 Main menu (screenshot-er moto):
   Buy VPN, Buy Proxy, Balance, Deposit, Referral, Support
 
-Auto Balance system (SQLite database):
+Auto Balance system (Turso / SQLite database):
   - /start korlei user-er account toiri hoy, balance surute ৳0
   - Balance button-e chap dile asol balance dekhay
   - Deposit: age taka-r poriman likhun, tarpor TrxID / screenshot
@@ -42,12 +42,25 @@ Auto Balance system (SQLite database):
   /importproducts  (shudhu admin, Backup .txt file diye products +
     payment settings firiye ana)
 
-Guruttopurno sotorkota (Render FREE):
-  Balance-er data ei bot-er SQLite file-e (balance.db) thake.
-  Render-er free service restart / redeploy hole ei file-er data
-  muche jete pare. Tai admin majhe majhe /exportbalances diye
-  backup niye rakhben. Dirghomeade 100% nirapod rakhte pore
-  external database (jemon Supabase / Neon) lagate hobe.
+Guruttopurno sotorkota (Render FREE) + Turso (ei version):
+  Balance / user / order / product-er data age ei bot-er SQLite
+  file-e (balance.db) thakto. Render-er free service restart /
+  redeploy hole ei file-er data muche jete pare.
+  EI VERSION-e Turso (free online database, libsql) jog kora hoyeche:
+  Render env-e TURSO_DATABASE_URL + TURSO_AUTH_TOKEN thakle sob data
+  Turso-te thakbe — restart/redeploy holeo ar muche jabe na.
+  Turso set kora na thakle, ba Turso-te jawa na gele, bot ager moto
+  balance.db file-ei cholbe (bot bondho hobe na).
+  SOTORKO: shop bot-er jonno ALADA Turso database lagbe (jemon
+  sm-shadin-shop). Video bot-er database (video-bot-users) kokhono
+  shop bot-e bosabe na — dui bot-er `users` table-er gathon alada,
+  ek database-e gele tothyo noshto hobe.
+  ARO SOTORKO: Turso khali obosthay suru hoy — purono balance.db-r
+  data nije theke Turso-te jabe na. Age /exportusers + /exportbalances
+  + Admin Panel-er Backup diye backup niye, Turso chalu korar pore
+  /importusers + /importproducts diye firiye anben, ar balance
+  /addbalance diye firiye anben. Backup na niye Turso chalu korle
+  purono balance 0 dekhabe!
 
 Ei version ta Render-er FREE Web Service-e cholar jonno toiri:
 Render Web Service health check-er jonno $PORT-e ekta choto server
@@ -70,9 +83,15 @@ import os
 import re
 import secrets
 import sqlite3
+
+try:
+    import libsql
+except ImportError:  # Turso na thakle ager moto SQLite file-e cholbe
+    libsql = None
 import string
 import urllib.request
 import threading
+import time
 from io import BytesIO
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -106,6 +125,18 @@ ADMIN_ID = os.environ.get("ADMIN_ID", "")
 # Secret na thakle /sms bondho thakbe, auto-match cholbe na.
 SMS_SECRET = os.environ.get("SMS_SECRET", "")
 DB_PATH = os.environ.get("DB_PATH", "balance.db")
+# Turso (free online database) — video bot-er moto eki poddhoti:
+# TURSO_DATABASE_URL + TURSO_AUTH_TOKEN thakle data Turso-te thakbe,
+# na thakle ager moto balance.db file-ei cholbe. Video bot-er database
+# (video-bot-users) ekhane kokhono bosabe na — shop-er jonno alada
+# database lagbe (jemon sm-shadin-shop).
+TURSO_DATABASE_URL = os.environ.get("TURSO_DATABASE_URL", "")
+TURSO_AUTH_TOKEN = os.environ.get("TURSO_AUTH_TOKEN", "")
+# Turso-te ekbar jawa na gele (bhul URL/token ba net somossa)
+# baki somoytay file-e cholbe — bot bondho hobe na. Kintu mone rakhben:
+# fallback somoye lekha data file-e jabe, Turso-te na; tai /stats-e
+# songrokkhon-er line-ta dekhe niben.
+_turso_unreachable = False
 
 BOT_USERNAME = "sm_shadin_shop_bot"
 PAYMENT_NUMBER = "01879173170"
@@ -193,22 +224,185 @@ def main_menu_for(user_id):
     return MAIN_MENU
 
 
+# ---------------- একাধিক অ্যাডমিন (২০২৬-১২-১১) ----------------
+# সেফটির জন্য শাদিনের দ্বিতীয় আইডিও অ্যাডমিন থাকবে, যাতে একটা
+# আইডিতে সমস্যা হলেও আরেকটা দিয়ে বট চালানো যায়।
+# - Render env ADMIN_ID-তে কমা দিয়ে একাধিক ID দেওয়া যায়:
+#   যেমন "111111,222222" — পুরনো একটা ID-ও আগের মতো চলবে।
+#   এরাই "মূল অ্যাডমিন" — শুধু এরাই অ্যাডমিন যোগ/বাদ করতে পারবে,
+#   এদের প্যানেল থেকে বাদ দেওয়া যাবে না।
+# - অতিরিক্ত অ্যাডমিন অ্যাডমিন প্যানেলের "👥 অ্যাডমিন ম্যানেজ" থেকে
+#   numeric ID লিখে যোগ করা যায়; তালিকা ডেটাবেসের settings-এ
+#   থাকে, তাই আর ফাইল আপলোড লাগবে না। অতিরিক্ত অ্যাডমিন বাকি
+#   সব প্যানেল কাজ পারবে, শুধু অ্যাডমিন তালিকা বদলাতে পারবে না।
+# - DB পড়তে সমস্যা হলে env-এর মূল অ্যাডমিন সবসময় কাজ করবে।
+_extra_admins_cache = None
+_extra_admins_cache_at = 0.0
+
+
+def _parse_admin_ids(raw):
+    ids = []
+    for part in re.split(r"[,\s]+", str(raw or "")):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            value = int(part)
+        except ValueError:
+            continue
+        if value > 0 and value not in ids:
+            ids.append(value)
+    return ids
+
+
+def env_admin_ids():
+    """Render env ADMIN_ID-র মূল অ্যাডমিনদের তালিকা।"""
+    return _parse_admin_ids(ADMIN_ID)
+
+
 def admin_id_int():
+    ids = env_admin_ids()
+    return ids[0] if ids else None
+
+
+def is_main_admin(user_id):
     try:
-        return int(ADMIN_ID)
+        return int(user_id) in env_admin_ids()
     except (TypeError, ValueError):
-        return None
+        return False
+
+
+def extra_admin_ids(force=False):
+    """প্যানেল থেকে যোগ করা অতিরিক্ত অ্যাডমিন (DB settings-এ থাকে)।"""
+    global _extra_admins_cache, _extra_admins_cache_at
+    now = time.time()
+    if (
+        not force
+        and _extra_admins_cache is not None
+        and now - _extra_admins_cache_at < 30
+    ):
+        return list(_extra_admins_cache)
+    try:
+        ids = _parse_admin_ids(get_setting("extra_admin_ids", ""))
+    except Exception as exc:
+        logger.warning("extra_admin_ids porte parini: %s", exc)
+        return list(_extra_admins_cache or [])
+    _extra_admins_cache = ids
+    _extra_admins_cache_at = now
+    return list(ids)
+
+
+def all_admin_ids():
+    ids = env_admin_ids()
+    for value in extra_admin_ids():
+        if value not in ids:
+            ids.append(value)
+    return ids
 
 
 def is_admin(user_id):
-    admin = admin_id_int()
-    return admin is not None and user_id == admin
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return False
+    if uid in env_admin_ids():
+        return True
+    return uid in extra_admin_ids()
+
+
+def add_extra_admin(new_id):
+    """অতিরিক্ত অ্যাডমিন যোগ করো। Returns (ok, message)।"""
+    global _extra_admins_cache, _extra_admins_cache_at
+    try:
+        uid = int(new_id)
+    except (TypeError, ValueError):
+        return False, "❌ এটা ঠিক numeric ID মনে হচ্ছে না। শুধু সংখ্যার ID লিখুন।"
+    if uid <= 0:
+        return False, "❌ এটা ঠিক numeric ID মনে হচ্ছে না। শুধু সংখ্যার ID লিখুন।"
+    if uid in env_admin_ids():
+        return False, "ℹ️ এই ID আগেই মূল অ্যাডমিন (Render env-এ আছে)।"
+    extras = extra_admin_ids(force=True)
+    if uid in extras:
+        return False, "ℹ️ এই ID আগেই অতিরিক্ত অ্যাডমিন তালিকায় আছে।"
+    extras.append(uid)
+    set_setting("extra_admin_ids", ",".join(str(x) for x in extras))
+    _extra_admins_cache = extras
+    _extra_admins_cache_at = time.time()
+    return True, f"✅ নতুন অ্যাডমিন যোগ হয়েছে: {uid}"
+
+
+def remove_extra_admin(remove_id):
+    """অতিরিক্ত অ্যাডমিন বাদ দাও। মূল অ্যাডমিন বাদ দেওয়া যায় না।"""
+    global _extra_admins_cache, _extra_admins_cache_at
+    try:
+        uid = int(remove_id)
+    except (TypeError, ValueError):
+        return False, "❌ এটা ঠিক numeric ID মনে হচ্ছে না।"
+    if uid in env_admin_ids():
+        return False, "❌ মূল অ্যাডমিনকে প্যানেল থেকে বাদ দেওয়া যাবে না।"
+    extras = extra_admin_ids(force=True)
+    if uid not in extras:
+        return False, "ℹ️ এই ID অতিরিক্ত অ্যাডমিন তালিকায় নেই।"
+    extras = [x for x in extras if x != uid]
+    set_setting("extra_admin_ids", ",".join(str(x) for x in extras))
+    _extra_admins_cache = extras
+    _extra_admins_cache_at = time.time()
+    return True, f"✅ অ্যাডমিন বাদ দেওয়া হয়েছে: {uid}"
+
+
+def admins_list_text():
+    lines = ["👥 অ্যাডমিন ম্যানেজ\n", "মূল অ্যাডমিন (Render env — বাদ দেওয়া যাবে না):"]
+    mains = env_admin_ids()
+    if mains:
+        lines += [f"• {x}" for x in mains]
+    else:
+        lines.append("• (env-এ ADMIN_ID বসানো নেই)")
+    lines.append("\nঅতিরিক্ত অ্যাডমিন (প্যানেল থেকে যোগ করা):")
+    extras = extra_admin_ids(force=True)
+    if extras:
+        lines += [f"• {x}" for x in extras]
+    else:
+        lines.append("• এখনো কেউ নেই")
+    lines.append(
+        "\nদ্বিতীয় আইডি যোগ করতে ওই আইডি থেকে @userinfobot-এ "
+        "/start দিয়ে numeric ID নিন, তারপর নিচের বাটনে চাপ দিয়ে ID লিখুন।"
+    )
+    return "\n".join(lines)
 
 
 # ---------------- Database ----------------
 
 def get_conn():
+    """Database connection dao — Turso thakle Turso, na thakle SQLite file.
+
+    TURSO_DATABASE_URL + TURSO_AUTH_TOKEN set kora thakle online
+    database-e jay — Render restart holeo data thake. Na thakle ager
+    moto balance.db file-e jay. Turso-te jawa na gele bot bondho na
+    hoye apatoto file-e chole, ar /stats-e seta dekhiye dey.
+    """
+    global _turso_unreachable
+    if TURSO_DATABASE_URL and libsql is not None and not _turso_unreachable:
+        try:
+            conn = libsql.connect(
+                TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN or ""
+            )
+            conn.execute("SELECT 1").fetchone()
+            return conn
+        except Exception as exc:
+            _turso_unreachable = True
+            logger.warning("Turso-te jawa jayni (%s) — apatoto file-e cholche", exc)
     return sqlite3.connect(DB_PATH)
+
+
+def db_storage_label():
+    """Data kothay thakche, /stats-e dekhanor jonno."""
+    if TURSO_DATABASE_URL and libsql is not None:
+        if _turso_unreachable:
+            return "⚠️ Turso-te jawa jayni, apatoto file-e cholche"
+        return "Turso (স্থায়ী ✅)"
+    if TURSO_DATABASE_URL and libsql is None:
+        return "⚠️ Turso set kora, kintu libsql install hoyni"
+    return "অস্থায়ী ফাইল ⚠️ (restart-e muche jete pare)"
 
 
 def init_db():
@@ -429,6 +623,34 @@ def tg_send(chat_id, text):
         _req.urlopen(req, timeout=10).read()
     except Exception as exc:
         logger.warning("tg_send failed: %s", exc)
+
+
+async def notify_admins(bot, text=None, photo=None, caption=None,
+                        reply_markup=None, parse_mode=None):
+    """Sob admin-er kache pathao — ekjon fail korle bakira pabe."""
+    sent = 0
+    for admin_id in all_admin_ids():
+        try:
+            if photo is not None:
+                await bot.send_photo(
+                    chat_id=admin_id, photo=photo, caption=caption,
+                    reply_markup=reply_markup, parse_mode=parse_mode,
+                )
+            else:
+                await bot.send_message(
+                    chat_id=admin_id, text=text,
+                    reply_markup=reply_markup, parse_mode=parse_mode,
+                )
+            sent += 1
+        except Exception as exc:
+            logger.warning("Admin %s-ke notify korte parini: %s", admin_id, exc)
+    return sent
+
+
+def tg_send_admins(text):
+    """SMS thread theke sob admin-ke pathao."""
+    for admin_id in all_admin_ids():
+        tg_send(admin_id, text)
 
 
 def ensure_user(user):
@@ -891,11 +1113,7 @@ def start_health_server():
                 if credited:
                     cust_id, new_bal = credited
                     tg_send(cust_id, f"✅ Auto Payment সফল! ৳{amount} আপনার ব্যালেন্সে যোগ হয়েছে। বর্তমান ব্যালেন্স: ৳{new_bal}")
-                    try:
-                        admin_int = int(ADMIN_ID)
-                    except (TypeError, ValueError):
-                        admin_int = None
-                    tg_send(admin_int, f"🤖 Auto-credited (SMS pore eseche, pending deposit auto-approve)! User ID: {cust_id}, পরিমাণ: ৳{amount}, বর্তমান ব্যালেন্স: ৳{new_bal}")
+                    tg_send_admins( f"🤖 Auto-credited (SMS pore eseche, pending deposit auto-approve)! User ID: {cust_id}, পরিমাণ: ৳{amount}, বর্তমান ব্যালেন্স: ৳{new_bal}")
                 logger.info("SMS received trxid=%s amount=%s credited=%s", trxid, amount, bool(credited))
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -1335,7 +1553,7 @@ async def pay_with_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
     _, _, name, duration, price, _ = row
-    if not ADMIN_ID:
+    if not all_admin_ids():
         await query.answer("এখন অর্ডার নেওয়া যাচ্ছে না।", show_alert=True)
         await query.edit_message_text(
             "দুঃখিত, এখন অর্ডার নেওয়া যাচ্ছে না। সরাসরি এখানে মেসেজ করুন:\n"
@@ -1361,7 +1579,7 @@ async def pay_with_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🆔 User ID: {code(user.id)}\n"
         f"💳 বাকি ব্যালেন্স: ৳{new_balance}"
     )
-    await context.bot.send_message(chat_id=ADMIN_ID, text=caption, parse_mode="HTML")
+    await notify_admins(context.bot, text=caption, parse_mode="HTML")
     if _ref and _ref[2]:
         _ref_id, _ref_total, _ = _ref
         add_balance(_ref_id, 5)
@@ -1470,7 +1688,7 @@ async def pay_proxy_with_balance(update: Update, context: ContextTypes.DEFAULT_T
         )
         return
     _, _, name, duration, price, _ = row
-    if not ADMIN_ID:
+    if not all_admin_ids():
         await query.answer("এখন অর্ডার নেওয়া যাচ্ছে না।", show_alert=True)
         await query.edit_message_text(
             "দুঃখিত, এখন অর্ডার নেওয়া যাচ্ছে না। সরাসরি এখানে মেসেজ করুন:\n"
@@ -1496,7 +1714,7 @@ async def pay_proxy_with_balance(update: Update, context: ContextTypes.DEFAULT_T
         f"🆔 User ID: {code(user.id)}\n"
         f"💳 বাকি ব্যালেন্স: ৳{new_balance}"
     )
-    await context.bot.send_message(chat_id=ADMIN_ID, text=caption, parse_mode="HTML")
+    await notify_admins(context.bot, text=caption, parse_mode="HTML")
     if _ref and _ref[2]:
         _ref_id, _ref_total, _ = _ref
         add_balance(_ref_id, 5)
@@ -1736,14 +1954,18 @@ async def importusers_command(update: Update, context: ContextTypes.DEFAULT_TYPE
             "বা /exportusers-এর লিস্টটা কপি করে /importusers-এর পরে পেস্ট করো।"
         )
         return
+    # NOTE (Turso): libsql-er Connection-e `total_changes` nei, tai
+    # notun user-er sonkha COUNT(*) diye mapa hoy — sqlite3-eo eki
+    # folafol dey (INSERT OR IGNORE-e duplicate barle count bare na).
     conn = get_conn()
-    before = conn.total_changes
+    before = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
     conn.executemany(
         "INSERT OR IGNORE INTO users (user_id, balance) VALUES (?, 0)",
         [(i,) for i in ids],
     )
     conn.commit()
-    added = conn.total_changes - before
+    after = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    added = after - before
     conn.close()
     total = get_user_count()
     await update.message.reply_text(
@@ -1956,7 +2178,8 @@ def get_stats_text():
         f"💳 ইউজারদের মোট ব্যালেন্স: ৳{total_balance}\n"
         f"🛒 মোট অর্ডার: {total_orders} টা (৳{order_total})\n"
         f"💰 Approve হওয়া Deposit: {dep_count} টা (৳{dep_total})\n"
-        f"🔗 Referral দিয়ে আসা ইউজার: {ref_users} জন"
+        f"🔗 Referral দিয়ে আসা ইউজার: {ref_users} জন\n"
+        f"💾 সংরক্ষণ: {db_storage_label()}"
     )
 
 
@@ -2013,8 +2236,22 @@ def admin_panel_keyboard():
         [InlineKeyboardButton("📊 Stats", callback_data="adm:stats"),
          InlineKeyboardButton("👥 Users", callback_data="adm:users")],
         [InlineKeyboardButton("📣 Broadcast", callback_data="adm:bcast")],
+        [InlineKeyboardButton("👥 অ্যাডমিন ম্যানেজ", callback_data="adm:admins")],
         [InlineKeyboardButton("💾 Backup", callback_data="adm:backup")],
     ])
+
+
+
+def admins_keyboard():
+    buttons = [
+        [InlineKeyboardButton("➕ নতুন অ্যাডমিন যোগ করুন", callback_data="adm:addadmin")],
+    ]
+    for uid in extra_admin_ids(force=True):
+        buttons.append([InlineKeyboardButton(
+            f"🗑 বাদ দিন: {uid}", callback_data=f"adm:deladmin:{uid}"
+        )])
+    buttons.append([InlineKeyboardButton("⬅️ Admin Panel", callback_data="adm:panel")])
+    return InlineKeyboardMarkup(buttons)
 
 
 def admin_panel_text():
@@ -2323,6 +2560,47 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if action == "admins":
+        if not is_main_admin(user.id):
+            await admin_edit(
+                query,
+                "👥 অ্যাডমিন ম্যানেজ শুধু মূল অ্যাডমিন করতে পারবে।\n"
+                "আপনি অতিরিক্ত অ্যাডমিন — বাকি সব প্যানেল কাজ করতে পারবেন।",
+                admin_panel_keyboard(),
+            )
+        else:
+            await admin_edit(query, admins_list_text(), admins_keyboard())
+        return
+
+    if action == "addadmin":
+        if not is_main_admin(user.id):
+            await admin_edit(
+                query, "❌ শুধু মূল অ্যাডমিন নতুন অ্যাডমিন যোগ করতে পারবে।",
+                admin_panel_keyboard(),
+            )
+            return
+        context.user_data["admin_state"] = {"step": "add_admin_id"}
+        await admin_edit(
+            query,
+            "➕ নতুন অ্যাডমিনের numeric Telegram ID লিখুন।\n"
+            "দ্বিতীয় আইডি থেকে @userinfobot-এ /start দিলেই ID পাবেন।",
+            admin_cancel_keyboard(),
+        )
+        return
+
+    if action == "deladmin":
+        if not is_main_admin(user.id):
+            await admin_edit(
+                query, "❌ শুধু মূল অ্যাডমিন অ্যাডমিন বাদ দিতে পারবে।",
+                admin_panel_keyboard(),
+            )
+            return
+        _ok, msg = remove_extra_admin(parts[2] if len(parts) > 2 else "")
+        await admin_edit(
+            query, msg + "\n\n" + admins_list_text(), admins_keyboard()
+        )
+        return
+
     if action == "backup":
         buf = BytesIO(products_backup_text().encode("utf-8"))
         await context.bot.send_document(
@@ -2486,6 +2764,24 @@ async def handle_admin_state(update, context):
             return True
         set_setting("usdt_rate", str(val))
         await done(f"✅ USDT Rate বদলানো হয়েছে: 1 USDT = ৳{val}")
+        return True
+
+    if step == "add_admin_id":
+        if not is_main_admin(user.id):
+            context.user_data.pop("admin_state", None)
+            await update.message.reply_text(
+                "❌ শুধু মূল অ্যাডমিন নতুন অ্যাডমিন যোগ করতে পারবে।",
+                reply_markup=admin_panel_keyboard(),
+            )
+            return True
+        ok, msg = add_extra_admin(text.strip().replace(" ", ""))
+        if not ok and "numeric" in msg:
+            await retry(msg + "\nআবার ID লিখুন।")
+            return True
+        context.user_data.pop("admin_state", None)
+        await update.message.reply_text(
+            msg + "\n\n" + admins_list_text(), reply_markup=admins_keyboard()
+        )
         return True
 
     if step == "broadcast":
@@ -2715,7 +3011,7 @@ async def handle_payment_proof(update: Update, context: ContextTypes.DEFAULT_TYP
 
     # Support: Support button chaple porer message admin-er kache jabe.
     if state == WAITING_SUPPORT:
-        if not ADMIN_ID:
+        if not all_admin_ids():
             await update.message.reply_text(
                 "দুঃখিত, এখন Support মেসেজ পাঠানো যাচ্ছে না। সরাসরি এখানে মেসেজ করুন:\n"
                 f"👉 {ORDER_LINK}"
@@ -2723,8 +3019,8 @@ async def handle_payment_proof(update: Update, context: ContextTypes.DEFAULT_TYP
             context.user_data.clear()
             return
         if update.message.photo:
-            await context.bot.send_photo(
-                chat_id=ADMIN_ID,
+            await notify_admins(
+                context.bot,
                 photo=update.message.photo[-1].file_id,
                 caption=(
                     "🎧 নতুন Support মেসেজ!\n"
@@ -2737,8 +3033,8 @@ async def handle_payment_proof(update: Update, context: ContextTypes.DEFAULT_TYP
                 parse_mode="HTML",
             )
         else:
-            await context.bot.send_message(
-                chat_id=ADMIN_ID,
+            await notify_admins(
+                context.bot,
                 text=(
                     "🎧 নতুন Support মেসেজ!\n"
                     f"👤 কাস্টমার: {esc(customer_label(user))}\n"
@@ -2819,7 +3115,7 @@ async def handle_payment_proof(update: Update, context: ContextTypes.DEFAULT_TYP
     if state == WAITING_DEPOSIT_PROOF:
         amount = context.user_data.get("deposit_amount", 0)
         method = context.user_data.get("deposit_method", "bkash")
-        if not ADMIN_ID:
+        if not all_admin_ids():
             await update.message.reply_text(
                 "দুঃখিত, এখন Deposit নেওয়া যাচ্ছে না। সরাসরি এখানে মেসেজ করুন:\n"
                 f"👉 {ORDER_LINK}"
@@ -2857,10 +3153,10 @@ async def handle_payment_proof(update: Update, context: ContextTypes.DEFAULT_TYP
                     f"📝 TrxID: {code(trxid_clean)}"
                     , parse_mode="HTML",
                 )
-                if ADMIN_ID:
+                if all_admin_ids():
                     try:
-                        await context.bot.send_message(
-                            chat_id=ADMIN_ID,
+                        await notify_admins(
+                            context.bot,
                             text=(
                                 "🤖 Auto-credited (SMS match, kono manual kaj lageni)!\n"
                                 f"👤 কাস্টমার: {esc(customer_label(user))}\n"
@@ -2921,13 +3217,13 @@ async def handle_payment_proof(update: Update, context: ContextTypes.DEFAULT_TYP
         ])
         if update.message.photo:
             photo_id = update.message.photo[-1].file_id
-            await context.bot.send_photo(
-                chat_id=ADMIN_ID, photo=photo_id,
+            await notify_admins(
+                context.bot, photo=photo_id,
                 caption=caption, reply_markup=keyboard, parse_mode="HTML",
             )
         else:
-            await context.bot.send_message(
-                chat_id=ADMIN_ID, text=caption, reply_markup=keyboard, parse_mode="HTML",
+            await notify_admins(
+                context.bot, text=caption, reply_markup=keyboard, parse_mode="HTML",
             )
         context.user_data.clear()
         if method == "binance":
@@ -2946,7 +3242,7 @@ async def handle_payment_proof(update: Update, context: ContextTypes.DEFAULT_TYP
     # Cash-e Proxy kenar proman (manual jachai)
     proxy = context.user_data.get("proxy")
     if state == WAITING_PROXY_PAYMENT and proxy:
-        if not ADMIN_ID:
+        if not all_admin_ids():
             logger.warning("ADMIN_ID set kora nei, tai proxy order forward kora jayni.")
             await update.message.reply_text(
                 "দুঃখিত, এখন অর্ডার নেওয়া যাচ্ছে না। সরাসরি এখানে মেসেজ করুন:\n"
@@ -2964,15 +3260,15 @@ async def handle_payment_proof(update: Update, context: ContextTypes.DEFAULT_TYP
         if update.message.photo:
             photo_id = update.message.photo[-1].file_id
             text = update.message.caption or ""
-            await context.bot.send_photo(
-                chat_id=ADMIN_ID,
+            await notify_admins(
+                context.bot,
                 photo=photo_id,
                 caption=pcaption + (f"\n📝 মেসেজ: {esc(text)}" if text else ""),
                 parse_mode="HTML",
             )
         else:
-            await context.bot.send_message(
-                chat_id=ADMIN_ID,
+            await notify_admins(
+                context.bot,
                 text=pcaption + f"\n📝 TrxID / মেসেজ: {code(update.message.text)}",
                 parse_mode="HTML",
             )
@@ -3015,7 +3311,7 @@ async def handle_payment_proof(update: Update, context: ContextTypes.DEFAULT_TYP
         f"👤 কাস্টমার: {esc(customer_label(user))}\n"
         f"🆔 User ID: {code(user.id)}"
     )
-    if not ADMIN_ID:
+    if not all_admin_ids():
         logger.warning("ADMIN_ID set kora nei, tai order forward kora jayni.")
         await update.message.reply_text(
             "দুঃখিত, এখন অর্ডার নেওয়া যাচ্ছে না। সরাসরি এখানে মেসেজ করুন:\n"
@@ -3025,15 +3321,15 @@ async def handle_payment_proof(update: Update, context: ContextTypes.DEFAULT_TYP
     if update.message.photo:
         photo_id = update.message.photo[-1].file_id
         text = update.message.caption or ""
-        await context.bot.send_photo(
-            chat_id=ADMIN_ID,
+        await notify_admins(
+            context.bot,
             photo=photo_id,
             caption=caption + (f"\n📝 মেসেজ: {esc(text)}" if text else ""),
             parse_mode="HTML",
         )
     else:
-        await context.bot.send_message(
-            chat_id=ADMIN_ID,
+        await notify_admins(
+            context.bot,
             text=caption + f"\n📝 TrxID / মেসেজ: {code(update.message.text)}",
             parse_mode="HTML",
         )
