@@ -2561,7 +2561,7 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if action == "admins":
-        if not is_main_admin(user.id):
+        if not is_admin(user.id):
             await admin_edit(
                 query,
                 "👥 অ্যাডমিন ম্যানেজ শুধু মূল অ্যাডমিন করতে পারবে।\n"
@@ -2573,7 +2573,7 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if action == "addadmin":
-        if not is_main_admin(user.id):
+        if not is_admin(user.id):
             await admin_edit(
                 query, "❌ শুধু মূল অ্যাডমিন নতুন অ্যাডমিন যোগ করতে পারবে।",
                 admin_panel_keyboard(),
@@ -2589,7 +2589,7 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if action == "deladmin":
-        if not is_main_admin(user.id):
+        if not is_admin(user.id):
             await admin_edit(
                 query, "❌ শুধু মূল অ্যাডমিন অ্যাডমিন বাদ দিতে পারবে।",
                 admin_panel_keyboard(),
@@ -2767,7 +2767,7 @@ async def handle_admin_state(update, context):
         return True
 
     if step == "add_admin_id":
-        if not is_main_admin(user.id):
+        if not is_admin(user.id):
             context.user_data.pop("admin_state", None)
             await update.message.reply_text(
                 "❌ শুধু মূল অ্যাডমিন নতুন অ্যাডমিন যোগ করতে পারবে।",
@@ -3399,6 +3399,10 @@ def main():
             handle_payment_proof,
         )
     )
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
     app.run_polling()
 
 
