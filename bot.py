@@ -117,6 +117,7 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 ADMIN_ID = os.environ.get("ADMIN_ID", "")
@@ -137,6 +138,8 @@ TURSO_AUTH_TOKEN = os.environ.get("TURSO_AUTH_TOKEN", "")
 # fallback somoye lekha data file-e jabe, Turso-te na; tai /stats-e
 # songrokkhon-er line-ta dekhe niben.
 _turso_unreachable = False
+_turso_unreachable_at = 0.0
+TURSO_RETRY_SECONDS = 60
 
 BOT_USERNAME = "sm_shadin_shop_bot"
 PAYMENT_NUMBER = "01879173170"
@@ -372,6 +375,20 @@ def admins_list_text():
 
 # ---------------- Database ----------------
 
+def _ensure_shop_tables(conn):
+    """Fallback file-e table na thakle baniye nao, bot jeno na vange."""
+    for ddl in (
+        "CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT, balance INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS deposits (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, username TEXT, amount INTEGER, trxid TEXT, status TEXT DEFAULT 'pending', created_at TEXT DEFAULT CURRENT_TIMESTAMP)",
+        "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)",
+        "CREATE TABLE IF NOT EXISTS sms_payments (trxid TEXT PRIMARY KEY, amount INTEGER, used INTEGER NOT NULL DEFAULT 0, received_at TEXT DEFAULT CURRENT_TIMESTAMP)",
+        "CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, kind TEXT, name TEXT, duration TEXT, price INTEGER, pay_method TEXT, status TEXT DEFAULT 'done', created_at TEXT DEFAULT CURRENT_TIMESTAMP)",
+        "CREATE TABLE IF NOT EXISTS products (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, name TEXT, duration TEXT, price INTEGER, active INTEGER NOT NULL DEFAULT 1, sort_order INTEGER NOT NULL DEFAULT 0)",
+    ):
+        conn.execute(ddl)
+    conn.commit()
+
+
 def get_conn():
     """Database connection dao — Turso thakle Turso, na thakle SQLite file.
 
@@ -380,7 +397,12 @@ def get_conn():
     moto balance.db file-e jay. Turso-te jawa na gele bot bondho na
     hoye apatoto file-e chole, ar /stats-e seta dekhiye dey.
     """
-    global _turso_unreachable
+    global _turso_unreachable, _turso_unreachable_at
+    if (
+        _turso_unreachable
+        and time.time() - _turso_unreachable_at >= TURSO_RETRY_SECONDS
+    ):
+        _turso_unreachable = False
     if TURSO_DATABASE_URL and libsql is not None and not _turso_unreachable:
         try:
             conn = libsql.connect(
@@ -390,8 +412,11 @@ def get_conn():
             return conn
         except Exception as exc:
             _turso_unreachable = True
+            _turso_unreachable_at = time.time()
             logger.warning("Turso-te jawa jayni (%s) — apatoto file-e cholche", exc)
-    return sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH)
+    _ensure_shop_tables(conn)
+    return conn
 
 
 def db_storage_label():
@@ -3346,7 +3371,7 @@ def main():
         raise SystemExit("BOT_TOKEN environment variable set kora nei!")
     init_db()
     start_health_server()
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app = ApplicationBuilder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("packages", packages_command))
     app.add_handler(CommandHandler("support", support_command))
@@ -3403,7 +3428,7 @@ def main():
         asyncio.get_event_loop()
     except RuntimeError:
         asyncio.set_event_loop(asyncio.new_event_loop())
-    app.run_polling()
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
