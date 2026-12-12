@@ -389,7 +389,7 @@ def _ensure_shop_tables(conn):
     conn.commit()
 
 
-def get_conn():
+def _open_conn():
     """Database connection dao — Turso thakle Turso, na thakle SQLite file.
 
     TURSO_DATABASE_URL + TURSO_AUTH_TOKEN set kora thakle online
@@ -417,6 +417,69 @@ def get_conn():
     conn = sqlite3.connect(DB_PATH)
     _ensure_shop_tables(conn)
     return conn
+
+
+_shared_conn = None
+_shared_lock = threading.Lock()
+
+
+class _SharedConn:
+    """Sthayi connection-er morok: close() no-op, tai purono code nirapod."""
+
+    def execute(self, sql, params=None):
+        with _shared_lock:
+            conn = _get_shared()
+            try:
+                return conn.execute(sql) if params is None else conn.execute(sql, params)
+            except Exception as exc:
+                if "no such table" in str(exc).lower():
+                    _ensure_shop_tables(conn)
+                    return conn.execute(sql) if params is None else conn.execute(sql, params)
+                raise
+
+    def executemany(self, sql, params):
+        with _shared_lock:
+            conn = _get_shared()
+            return conn.executemany(sql, params)
+
+    def commit(self):
+        with _shared_lock:
+            try:
+                _get_shared().commit()
+            except Exception as exc:
+                logger.warning("DB commit failed (%s)", exc)
+                _drop_shared()
+
+    def close(self):
+        pass
+
+
+def _get_shared():
+    global _shared_conn
+    if (
+        _shared_conn is not None
+        and _turso_unreachable
+        and time.time() - _turso_unreachable_at >= TURSO_RETRY_SECONDS
+    ):
+        _drop_shared()  # Turso fire eseche kina abar try hobe
+    if _shared_conn is None:
+        _shared_conn = _open_conn()
+    return _shared_conn
+
+
+def _drop_shared():
+    global _shared_conn
+    if _shared_conn is not None:
+        try:
+            _shared_conn.close()
+        except Exception:
+            pass
+    _shared_conn = None
+
+
+def get_conn():
+    """Sthayi connection dao — protibar notun Turso connect noy (speed)."""
+    return _SharedConn()
 
 
 def db_storage_label():
@@ -3369,8 +3432,8 @@ async def handle_payment_proof(update: Update, context: ContextTypes.DEFAULT_TYP
 def main():
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN environment variable set kora nei!")
+    start_health_server()  # age health server, nahole Render restart kore dey
     init_db()
-    start_health_server()
     app = ApplicationBuilder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("packages", packages_command))
