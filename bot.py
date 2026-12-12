@@ -741,7 +741,15 @@ def tg_send_admins(text):
         tg_send(admin_id, text)
 
 
+_ensure_user_cache = {}
+
+
 def ensure_user(user):
+    # Protibar tap-e Turso-te lekha slow kore — 10 minute cache.
+    now = time.time()
+    if now - _ensure_user_cache.get(user.id, 0) < 600:
+        return
+    _ensure_user_cache[user.id] = now
     conn = get_conn()
     conn.execute(
         "INSERT OR IGNORE INTO users (user_id, username, first_name, balance)"
@@ -929,14 +937,24 @@ def get_user_count():
     return row[0] if row else 0
 
 
+_settings_cache = {}
+
+
 def get_setting(key, default=""):
+    now = time.time()
+    cached = _settings_cache.get(key)
+    if cached and now - cached[1] < 30:
+        return cached[0] if cached[0] is not None else default
     conn = get_conn()
     row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
     conn.close()
-    return row[0] if row else default
+    value = row[0] if row else None
+    _settings_cache[key] = (value, now)
+    return value if value is not None else default
 
 
 def set_setting(key, value):
+    _settings_cache[key] = (value, time.time())
     conn = get_conn()
     conn.execute(
         "INSERT INTO settings (key, value) VALUES (?, ?) "
@@ -969,8 +987,15 @@ def seed_products_if_empty():
     conn.close()
 
 
+_products_cache = {}
+
+
 def get_products(kind):
     """Chalu (active) product-er list: [(id, name, duration, price), ...]."""
+    now = time.time()
+    cached = _products_cache.get(kind)
+    if cached and now - cached[1] < 60:
+        return cached[0]
     conn = get_conn()
     rows = conn.execute(
         "SELECT id, name, duration, price FROM products"
@@ -978,6 +1003,7 @@ def get_products(kind):
         (kind,),
     ).fetchall()
     conn.close()
+    _products_cache[kind] = (rows, time.time())
     return rows
 
 
@@ -1364,11 +1390,20 @@ def format_delivery_details(details):
 
 # ---------------- Force join (channel join + Verify Access) ----------------
 
+_member_cache = {}
+
+
 async def is_channel_member(bot, user_id):
     """True = joined, False = not joined, None = check kora jayni (bot admin na / channel vul)."""
+    now = time.time()
+    cached = _member_cache.get(user_id)
+    if cached and cached[0] is True and now - cached[1] < 600:
+        return True
     try:
         member = await bot.get_chat_member(chat_id=FORCE_JOIN_CHANNEL, user_id=user_id)
-        return member.status in ("member", "administrator", "creator", "restricted")
+        result = member.status in ("member", "administrator", "creator", "restricted")
+        _member_cache[user_id] = (result, time.time())
+        return result
     except Exception as e:
         logger.warning(f"Force-join check failed for {user_id}: {e}")
         return None
