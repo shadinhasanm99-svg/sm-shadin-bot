@@ -426,21 +426,31 @@ _shared_lock = threading.Lock()
 class _SharedConn:
     """Sthayi connection-er morok: close() no-op, tai purono code nirapod."""
 
+    def _run(self, method, sql, params):
+        conn = _get_shared()
+        try:
+            return getattr(conn, method)(sql) if params is None else getattr(conn, method)(sql, params)
+        except Exception as exc:
+            text = str(exc).lower()
+            if "no such table" in text:
+                _ensure_shop_tables(conn)
+                return getattr(conn, method)(sql) if params is None else getattr(conn, method)(sql, params)
+            if any(k in text for k in ("hrana", "stream not found", "404", "502", "connection closed", "closed", "unreachable", "timed out", "timeout")):
+                # Purono Turso connection more geche — fele diye notun
+                # connection-e ekbar abar chesta koro, bot chup thakbe na.
+                logger.warning("DB connection hariye geche (%s) — abar connect korchi", exc)
+                _drop_shared()
+                conn = _get_shared()
+                return getattr(conn, method)(sql) if params is None else getattr(conn, method)(sql, params)
+            raise
+
     def execute(self, sql, params=None):
         with _shared_lock:
-            conn = _get_shared()
-            try:
-                return conn.execute(sql) if params is None else conn.execute(sql, params)
-            except Exception as exc:
-                if "no such table" in str(exc).lower():
-                    _ensure_shop_tables(conn)
-                    return conn.execute(sql) if params is None else conn.execute(sql, params)
-                raise
+            return self._run("execute", sql, params)
 
     def executemany(self, sql, params):
         with _shared_lock:
-            conn = _get_shared()
-            return conn.executemany(sql, params)
+            return self._run("executemany", sql, params)
 
     def commit(self):
         with _shared_lock:
@@ -3464,6 +3474,17 @@ async def handle_payment_proof(update: Update, context: ContextTypes.DEFAULT_TYP
     )
 
 
+async def _global_error_handler(update, context):
+    """Kono handler-e somossa hole bot chup thakbe na — log kore
+    user-ke janiye debe, porer tap abar kaj korbe."""
+    logger.warning("Handler error: %s", context.error)
+    try:
+        if update is not None and getattr(update, "message", None):
+            await update.message.reply_text("একটু সমস্যা হয়েছে, আবার চাপ দিন।")
+    except Exception:
+        pass
+
+
 def main():
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN environment variable set kora nei!")
@@ -3526,6 +3547,7 @@ def main():
         asyncio.get_event_loop()
     except RuntimeError:
         asyncio.set_event_loop(asyncio.new_event_loop())
+    app.add_error_handler(_global_error_handler)
     app.run_polling(drop_pending_updates=True)
 
 
