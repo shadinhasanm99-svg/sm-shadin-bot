@@ -2090,16 +2090,27 @@ async def importusers_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     # NOTE (Turso): libsql-er Connection-e `total_changes` nei, tai
     # notun user-er sonkha COUNT(*) diye mapa hoy — sqlite3-eo eki
     # folafol dey (INSERT OR IGNORE-e duplicate barle count bare na).
-    conn = get_conn()
-    before = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-    conn.executemany(
-        "INSERT OR IGNORE INTO users (user_id, balance) VALUES (?, 0)",
-        [(i,) for i in ids],
+    def _do_import():
+        conn = get_conn()
+        try:
+            before = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            for i in range(0, len(ids), 100):
+                chunk = ids[i:i + 100]
+                marks = ",".join("(?, 0)" for _ in chunk)
+                conn.execute(
+                    f"INSERT OR IGNORE INTO users (user_id, balance) VALUES {marks}",
+                    tuple(chunk),
+                )
+            conn.commit()
+            after = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            return after - before
+        finally:
+            conn.close()
+
+    await update.message.reply_text(
+        f"⏳ {len(ids)} জন ইউজার ইম্পোর্ট হচ্ছে, একটু অপেক্ষা করুন..."
     )
-    conn.commit()
-    after = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-    added = after - before
-    conn.close()
+    added = await asyncio.to_thread(_do_import)
     total = get_user_count()
     await update.message.reply_text(
         f"✅ Import শেষ! নতুন ইউজার যোগ: {added} জন, মোট ইউজার: {total} জন।"
@@ -2107,20 +2118,36 @@ async def importusers_command(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def do_broadcast(bot, message):
-    """Sob user-ke broadcast pathan. Returns (peyeche, payni).
-    /broadcast command ar Admin Panel, dujonei eki function chalai."""
+    """Sob user-ke broadcast — ekshathe 10 jon kore (parallel).
+
+    Age ekjon ekjon kore pathano hoto, 400-500 user-e onek minute
+    lege bot atke thakto. Ekhon batch-e jay, flood limit ele
+    opekkha kore abar chesta kore. Returns (peyeche, payni).
+    """
     user_ids = get_all_user_ids()
     text = f"📢 SM SHADIN Shop:\n\n{message}"
     success = 0
     failed = 0
-    for uid in user_ids:
-        try:
-            await bot.send_message(chat_id=uid, text=text)
-            success += 1
-        except Exception as exc:
-            logger.warning("Broadcast pathate parini %s: %s", uid, exc)
-            failed += 1
-        await asyncio.sleep(0.05)
+    sem = asyncio.Semaphore(10)
+
+    async def _send(uid):
+        nonlocal success, failed
+        async with sem:
+            for attempt in range(3):
+                try:
+                    await bot.send_message(chat_id=uid, text=text)
+                    success += 1
+                    return
+                except Exception as exc:
+                    wait = getattr(exc, "retry_after", None)
+                    if wait and attempt < 2:
+                        await asyncio.sleep(float(wait) + 1)
+                        continue
+                    failed += 1
+                    logger.warning("Broadcast pathate parini %s: %s", uid, exc)
+                    return
+
+    await asyncio.gather(*(_send(uid) for uid in user_ids))
     return success, failed
 
 
