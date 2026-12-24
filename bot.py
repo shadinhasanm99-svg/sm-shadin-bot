@@ -76,6 +76,8 @@ Run:
 """
 
 import asyncio
+import hashlib
+import hmac
 import html
 import json
 import logging
@@ -89,6 +91,7 @@ try:
 except ImportError:  # Turso na thakle ager moto SQLite file-e cholbe
     libsql = None
 import string
+import urllib.parse
 import urllib.request
 import threading
 import time
@@ -151,6 +154,15 @@ PAYMENT_NUMBER = "01879173170"
 # kono SMS/webhook nei, tai SMS AutoPay ekhane cholbe na; admin Binance
 # app-e Order ID dekhe verify korbe.
 BINANCE_UID = "1204191349"
+# Binance Pay auto-verify (2026-12-24): Render env-e BINANCE_API_KEY +
+# BINANCE_API_SECRET thakle customer-er Order ID Binance API diye check
+# hobe. Real Order ID + exact USDT amount mille balance AUTO jog hobe;
+# na mille sorasori REJECT hobe, manual request admin-er kache jabe na.
+# API key obosshoi READ-ONLY hote hobe (withdraw/spot off). Secret
+# kokhono code-e ba chat-e likhbe na, shudhu Render env-e thakbe.
+# Key set na thakle ager moto manual Approve/Reject cholbe.
+BINANCE_API_KEY = os.environ.get("BINANCE_API_KEY", "").strip()
+BINANCE_API_SECRET = os.environ.get("BINANCE_API_SECRET", "").strip()
 USDT_TO_BDT = 125
 ORDER_LINK = "https://t.me/BestservicSM"
 CHANNEL_LINK = "https://t.me/socialmarketing22"
@@ -654,6 +666,79 @@ def is_trxid_already_credited(trxid):
     ).fetchone()
     conn.close()
     return row is not None
+
+
+def _norm_binance_id(value):
+    """Order ID tulonar jonno sajano: M_ prefix thakleo na thakleo mile."""
+    text = str(value or "").strip().upper().replace(" ", "")
+    if text.startswith("M_"):
+        text = text[2:]
+    return text
+
+
+def _binance_tx_matches(tx, order_id, usdt_cents):
+    """Ekta Binance Pay transaction customer-er Order ID + exact USDT
+    amount-er sathe mile kina. Shudhu incoming (amount > 0) USDT."""
+    try:
+        amount = float(tx.get("amount", 0))
+    except (TypeError, ValueError):
+        return False
+    if amount <= 0:
+        return False
+    if str(tx.get("currency", "")).upper() != "USDT":
+        return False
+    if int(round(amount * 100)) != int(usdt_cents):
+        return False
+    wanted = _norm_binance_id(order_id)
+    if not wanted:
+        return False
+    for key in ("transactionId", "orderId", "id", "merchantTradeNo"):
+        if tx.get(key) and _norm_binance_id(tx.get(key)) == wanted:
+            return True
+    return False
+
+
+def verify_binance_pay(order_id, usdt_cents):
+    """Binance Pay history API diye Order ID verify korun.
+    Returns (matched: bool, reason: str). Reason: matched / not_found /
+    api_not_set / api_error. Secret kokhono log-e jabe na."""
+    if not BINANCE_API_KEY or not BINANCE_API_SECRET:
+        return (False, "api_not_set")
+    try:
+        # Server time niye timestamp sajano, clock ulta-palta holeo cholbe.
+        with urllib.request.urlopen(
+            "https://api.binance.com/api/v3/time", timeout=10
+        ) as resp:
+            server_ms = int(json.loads(resp.read().decode())["serverTime"])
+    except Exception:
+        server_ms = int(time.time() * 1000)
+    params = {
+        "startTime": server_ms - 30 * 24 * 60 * 60 * 1000,
+        "endTime": server_ms,
+        "limit": 100,
+        "recvWindow": 10000,
+        "timestamp": server_ms,
+    }
+    query = urllib.parse.urlencode(params)
+    signature = hmac.new(
+        BINANCE_API_SECRET.encode(), query.encode(), hashlib.sha256
+    ).hexdigest()
+    url = (
+        "https://api.binance.com/sapi/v1/pay/transactions?"
+        + query + "&signature=" + signature
+    )
+    req = urllib.request.Request(url, headers={"X-MBX-APIKEY": BINANCE_API_KEY})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            payload = json.loads(resp.read().decode())
+    except Exception as exc:
+        logger.warning("Binance Pay verify API error: %s", type(exc).__name__)
+        return (False, "api_error")
+    rows = payload.get("data") or []
+    for tx in rows:
+        if isinstance(tx, dict) and _binance_tx_matches(tx, order_id, usdt_cents):
+            return (True, "matched")
+    return (False, "not_found")
 
 
 def auto_approve_pending_deposit(trxid, amount):
@@ -2343,6 +2428,48 @@ def get_stats_text():
     )
 
 
+async def binancecheck_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin test: /binancecheck <Order ID> <USDT> — API kaj kore kina dekha."""
+    if not is_admin(update.effective_user.id):
+        return
+    if len(context.args) != 2:
+        await update.message.reply_text(
+            "ব্যবহার: /binancecheck <Order ID> <USDT>\n"
+            "যেমন: /binancecheck 123456789012345678 0.20"
+        )
+        return
+    order_id = context.args[0].strip()
+    try:
+        usdt_cents = int(round(float(context.args[1]) * 100))
+    except ValueError:
+        await update.message.reply_text("USDT পরিমাণটা সংখ্যায় লিখুন, যেমন 0.20")
+        return
+    if not BINANCE_API_KEY or not BINANCE_API_SECRET:
+        await update.message.reply_text(
+            "❌ Binance API key/secret Render env-এ set করা নেই। "
+            "BINANCE_API_KEY আর BINANCE_API_SECRET set করুন।"
+        )
+        return
+    matched, reason = await asyncio.to_thread(
+        verify_binance_pay, order_id, usdt_cents
+    )
+    if matched:
+        await update.message.reply_text(
+            f"✅ Binance Pay verify সফল! Order ID {code(order_id)} "
+            f"আর {usdt_cents / 100:.2f} USDT মিলেছে।",
+            parse_mode="HTML",
+        )
+    elif reason == "not_found":
+        await update.message.reply_text(
+            "❌ এই Order ID / পরিমাণ Binance Pay history-তে পাওয়া যায়নি।"
+        )
+    else:
+        await update.message.reply_text(
+            "⚠️ Binance API-তে এখন যোগাযোগ করা যাচ্ছে না। "
+            "API key read-only আছে কিনা আর secret ঠিক আছে কিনা দেখুন।"
+        )
+
+
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.message.from_user
     if not is_admin(user.id):
@@ -3242,7 +3369,7 @@ async def handle_payment_proof(update: Update, context: ContextTypes.DEFAULT_TYP
                 f"💰 {usdt_cents / 100:.2f} USDT (৳{amount}) Deposit করুন Binance Pay দিয়ে:\n"
                 f"🟡 Binance UID: {code(get_binance_uid())}\n\n"
                 "✅ পেমেন্টের পর Binance Pay Order ID টা এখানে লিখে পাঠান।\n"
-                "অ্যাডমিন Order ID চেক করে Approve করলে আপনার ব্যালেন্সে টাকা যোগ হয়ে যাবে।",
+                "সঠিক Order ID দিলে বট অটো চেক করে সাথে সাথে ব্যালেন্সে টাকা যোগ করে দেবে। ভুল Order ID দিলে সরাসরি reject হয়ে যাবে।",
                 parse_mode="HTML",
             )
             return
@@ -3332,7 +3459,7 @@ async def handle_payment_proof(update: Update, context: ContextTypes.DEFAULT_TYP
                 return
         # ---- Binance Pay: Order ID duplicate check (kono SMS auto-match nei) ----
         if method == "binance" and trxid:
-            _m = re.search(r"\d{10,}", trxid.replace(" ", ""))
+            _m = re.search(r"(?:M_)?\d{10,}", trxid.replace(" ", ""), re.IGNORECASE)
             order_id = _m.group(0) if _m else trxid.replace(" ", "")
             if is_trxid_already_credited(order_id):
                 context.user_data.clear()
@@ -3343,6 +3470,63 @@ async def handle_payment_proof(update: Update, context: ContextTypes.DEFAULT_TYP
                 )
                 return
             trxid = order_id
+            # ---- Binance Pay auto-verify (API key set thakle) ----
+            # Real Order ID + exact USDT mille AUTO credit; na mille
+            # sorasori REJECT, manual request admin-er kache jabe na.
+            if BINANCE_API_KEY and BINANCE_API_SECRET and not update.message.photo:
+                usdt_value = context.user_data.get("deposit_usdt")
+                usdt_cents = int(round(float(usdt_value) * 100)) if usdt_value else 0
+                matched, reason = await asyncio.to_thread(
+                    verify_binance_pay, order_id, usdt_cents
+                )
+                if matched:
+                    dep_id = create_deposit(
+                        user.id, user.username, amount, order_id, "binance"
+                    )
+                    set_deposit_status(dep_id, "auto_approved")
+                    new_balance = add_balance(user.id, amount)
+                    context.user_data.clear()
+                    await update.message.reply_text(
+                        f"✅ Auto Payment সফল! {usdt_cents / 100:.2f} USDT "
+                        f"(৳{amount}) আপনার ব্যালেন্সে যোগ হয়েছে।\n"
+                        f"💳 বর্তমান ব্যালেন্স: ৳{new_balance}\n"
+                        f"📝 Order ID: {code(order_id)}",
+                        parse_mode="HTML",
+                    )
+                    try:
+                        await notify_admins(
+                            context.bot,
+                            text=(
+                                "🤖 Auto-credited (Binance Pay API verify, "
+                                "manual kaj lageni)!\n"
+                                f"👤 কাস্টমার: {esc(customer_label(user))}\n"
+                                f"🆔 User ID: {code(user.id)}\n"
+                                f"💵 পরিমাণ: {usdt_cents / 100:.2f} USDT = ৳{amount}\n"
+                                f"📝 Order ID: {code(order_id)}\n"
+                                f"💳 বর্তমান ব্যালেন্স: ৳{new_balance}"
+                            ),
+                            parse_mode="HTML",
+                        )
+                    except Exception:
+                        pass
+                    return
+                if reason == "not_found":
+                    # Bhul Order ID / bhul poriman: sorasori reject.
+                    # State rekhe deoa holo, customer sothik Order ID
+                    # abar pathate parbe, amount notun kore likhte hobe na.
+                    await update.message.reply_text(
+                        "❌ Deposit reject হয়েছে। এই Order ID / পরিমাণ "
+                        "Binance Pay-তে পাওয়া যায়নি।\n"
+                        "পেমেন্ট করে থাকলে ১ মিনিট অপেক্ষা করে সঠিক "
+                        "Order ID টা আবার পাঠান।"
+                    )
+                    return
+                # API error: bhul reject na kore abar chesta korte bola.
+                await update.message.reply_text(
+                    "⚠️ এখন Binance verify করা যাচ্ছে না। "
+                    "একটু পরে একই Order ID টা আবার পাঠান।"
+                )
+                return
         dep_id = create_deposit(user.id, user.username, amount, trxid, method)
         if method == "binance":
             usdt = context.user_data.get("deposit_usdt")
@@ -3533,6 +3717,7 @@ def main():
     app.add_handler(CommandHandler("away", away_command))
     app.add_handler(CommandHandler("reply", reply_command))
     app.add_handler(CommandHandler("stats", stats_command))
+    app.add_handler(CommandHandler("binancecheck", binancecheck_command))
     app.add_handler(CommandHandler("admin", admin_command))
     app.add_handler(CommandHandler("importproducts", importproducts_command))
     # Admin Panel-er step-er text menu button-er age dhora hoy (group -1),
