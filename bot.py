@@ -731,6 +731,17 @@ def verify_binance_pay(order_id, usdt_cents):
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             payload = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        # Binance error code-ta rekhe deoa holo, jate karon bujha jay
+        # (jemon -1022 = secret bhul/ulta, -2015 = key/IP/permission).
+        # Code chara ar kichu log-e jabe na, secret kokhono na.
+        err_code = ""
+        try:
+            err_code = str(json.loads(exc.read().decode()).get("code", ""))
+        except Exception:
+            pass
+        logger.warning("Binance Pay verify API error code: %s", err_code or exc.code)
+        return (False, f"api_error:{err_code or exc.code}")
     except Exception as exc:
         logger.warning("Binance Pay verify API error: %s", type(exc).__name__)
         return (False, "api_error")
@@ -2464,9 +2475,18 @@ async def binancecheck_command(update: Update, context: ContextTypes.DEFAULT_TYP
             "❌ এই Order ID / পরিমাণ Binance Pay history-তে পাওয়া যায়নি।"
         )
     else:
+        err_code = reason.split(":", 1)[1] if ":" in reason else ""
+        meaning = {
+            "-1022": "secret code ভুল বা key/secret উল্টা বসেছে",
+            "-2015": "API key, IP বা permission ঠিক নেই",
+            "-2014": "API key ঠিক নেই",
+            "-1021": "সময় মেলেনি, আবার চেষ্টা করুন",
+        }.get(err_code, "API key read-only আছে কিনা আর secret ঠিক আছে কিনা দেখুন")
         await update.message.reply_text(
-            "⚠️ Binance API-তে এখন যোগাযোগ করা যাচ্ছে না। "
-            "API key read-only আছে কিনা আর secret ঠিক আছে কিনা দেখুন।"
+            "⚠️ Binance API-তে এখন যোগাযোগ করা যাচ্ছে না।\n"
+            f"Error code: {code(err_code or '-')}\n"
+            f"মানে: {meaning}।",
+            parse_mode="HTML",
         )
 
 
