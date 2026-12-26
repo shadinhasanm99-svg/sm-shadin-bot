@@ -3140,9 +3140,11 @@ async def handle_admin_document(update: Update, context: ContextTypes.DEFAULT_TY
     """Backup .txt file pele products + payment settings firiye anun."""
     user = update.message.from_user
     if not is_admin(user.id):
+        await handle_unknown(update, context)
         return
     admin_state = context.user_data.get("admin_state") or {}
     if admin_state.get("step") != "import_products_wait":
+        await handle_unknown(update, context)
         return
     doc = update.message.document
     if not doc or not (doc.file_name or "").lower().endswith(".txt"):
@@ -3705,6 +3707,26 @@ async def handle_payment_proof(update: Update, context: ContextTypes.DEFAULT_TYP
     )
 
 
+async def handle_unknown(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Auto reply: oporichito command / sticker / voice / file ele
+    chup na theke menu-r dike nirdesh dao. Shudhu private chat-e."""
+    if update.message is None or (
+        update.message.chat and update.message.chat.type != "private"
+    ):
+        return
+    user = update.message.from_user
+    ensure_user(user)
+    if not await check_force_join(update.message, context.bot, user.id):
+        return
+    await update.message.reply_text(
+        "👋 আমি এই মেসেজটা বুঝতে পারিনি।\n"
+        "নিচের মেনু থেকে অপশন বেছে নিন, অথবা মেনু আবার পেতে "
+        "/start লিখুন।\n"
+        "সাহায্য লাগলে Support বাটনে চাপ দিন।",
+        reply_markup=main_menu_for(user.id),
+    )
+
+
 async def _global_error_handler(update, context):
     """Kono handler-e somossa hole bot chup thakbe na — log kore
     user-ke janiye debe, porer tap abar kaj korbe."""
@@ -3775,6 +3797,9 @@ def main():
             handle_payment_proof,
         )
     )
+    # Auto reply catch-all: uporer kono handler-e na porle (oporichito
+    # command, sticker, voice, audio ityadi) shesh-e eta cholbe.
+    app.add_handler(MessageHandler(filters.ALL & ~filters.StatusUpdate.ALL, handle_unknown))
     try:
         asyncio.get_event_loop()
     except RuntimeError:
